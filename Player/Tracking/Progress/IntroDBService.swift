@@ -99,10 +99,41 @@ public struct IntroDBSegmentHighlight {
 public final class IntroDBService {
     public static let shared = IntroDBService()
     
+    private struct CacheEntry {
+        let segments: [IntroDBSegment]
+        let storedAt: Date
+    }
+    
+    private let lock = NSLock()
+    private var cache: [String: CacheEntry] = [:]
+    private var inFlight: [String: [(Result<[IntroDBSegment], Error>) -> Void]] = [:]
+    private let cacheLifetime: TimeInterval = 6 * 60 * 60
+    private let maxCacheEntries = 100
+    
     private init() {}
     
-    public func fetchSegments(for mediaInfo: MediaInfo, completion: @escaping (Result<[IntroDBSegment], Error>) -> Void) {
-        var components = URLComponents(string: "https://api.theintrodb.org/v2/media")
+    public func fetchSegments(for mediaInfo: MediaInfo, durationMs: Int? = nil, completion: @escaping (Result<[IntroDBSegment], Error>) -> Void) {
+        let cacheKey = makeCacheKey(for: mediaInfo, durationMs: durationMs)
+        
+        lock.lock()
+        if let entry = cache[cacheKey],
+           Date().timeIntervalSince(entry.storedAt) < cacheLifetime {
+            let segments = entry.segments
+            lock.unlock()
+            completion(.success(segments))
+            return
+        }
+        
+        if var waiters = inFlight[cacheKey] {
+            waiters.append(completion)
+            inFlight[cacheKey] = waiters
+            lock.unlock()
+            return
+        }
+        inFlight[cacheKey] = [completion]
+        lock.unlock()
+        
+        var components = URLComponents(string: "https://api.theintrodb.org/v4/media")
         var queryItems: [URLQueryItem] = []
         
         switch mediaInfo {
@@ -114,36 +145,78 @@ public final class IntroDBService {
             queryItems.append(URLQueryItem(name: "episode", value: String(episodeNumber)))
         }
         
+        if let durationMs, durationMs > 0 {
+            queryItems.append(URLQueryItem(name: "duration_ms", value: String(durationMs)))
+        }
+        
+        queryItems.append(URLQueryItem(name: "details", value: "true"))
         components?.queryItems = queryItems
         
         guard let url = components?.url else {
-            completion(.failure(NSError(domain: "IntroDBService", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to build IntroDB URL"])))
+            finish(cacheKey: cacheKey, result: .failure(NSError(domain: "IntroDBService", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to build IntroDB URL"])))
             return
         }
         
-        URLSession.shared.dataTask(with: url) { data, response, error in
+        URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+            guard let self else { return }
+            
             if let error {
-                completion(.failure(error))
+                self.finish(cacheKey: cacheKey, result: .failure(error))
                 return
             }
             
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                completion(.failure(NSError(domain: "IntroDBService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "IntroDB returned status \(http.statusCode)"])))
+                if http.statusCode == 404 {
+                    self.finish(cacheKey: cacheKey, result: .success([]))
+                } else {
+                    self.finish(cacheKey: cacheKey, result: .failure(NSError(domain: "IntroDBService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "IntroDB returned status \(http.statusCode)"])))
+                }
                 return
             }
             
             guard let data else {
-                completion(.failure(NSError(domain: "IntroDBService", code: -2, userInfo: [NSLocalizedDescriptionKey: "IntroDB response is empty"])))
+                self.finish(cacheKey: cacheKey, result: .failure(NSError(domain: "IntroDBService", code: -2, userInfo: [NSLocalizedDescriptionKey: "IntroDB response is empty"])))
                 return
             }
             
             do {
                 let decoded = try JSONDecoder().decode(IntroDBResponse.self, from: data)
-                completion(.success(self.makeSegments(from: decoded)))
+                self.finish(cacheKey: cacheKey, result: .success(self.makeSegments(from: decoded)))
             } catch {
-                completion(.failure(error))
+                self.finish(cacheKey: cacheKey, result: .failure(error))
             }
         }.resume()
+    }
+    
+    private func finish(cacheKey: String, result: Result<[IntroDBSegment], Error>) {
+        lock.lock()
+        let waiters = inFlight.removeValue(forKey: cacheKey) ?? []
+        if case .success(let segments) = result {
+            if cache.count >= maxCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[cacheKey] = CacheEntry(segments: segments, storedAt: Date())
+        }
+        lock.unlock()
+        
+        for waiter in waiters {
+            waiter(result)
+        }
+    }
+    
+    private func makeCacheKey(for mediaInfo: MediaInfo, durationMs: Int?) -> String {
+        let base: String
+        switch mediaInfo {
+        case .movie(let id, _):
+            base = "movie_\(id)"
+        case .episode(let showId, _, let seasonNumber, let episodeNumber):
+            base = "episode_\(showId)_s\(seasonNumber)_e\(episodeNumber)"
+        }
+        
+        guard let durationMs, durationMs > 0 else { return base }
+        
+        let bucket = max(0, durationMs / 1000) / 10 * 10
+        return "\(base)_d\(bucket)"
     }
     
     public func highlights(for segments: [IntroDBSegment], duration: Double) -> [IntroDBSegmentHighlight] {
@@ -168,18 +241,22 @@ public final class IntroDBService {
     public func activeSegment(at position: Double, in segments: [IntroDBSegment], duration: Double?) -> IntroDBSegment? {
         let resolvedDuration = duration ?? 0
         
-        return segments
-            .sorted {
-                if $0.db.priority == $1.db.priority {
-                    return $0.confidence > $1.confidence
+        var best: IntroDBSegment?
+        for segment in segments {
+            let segmentEnd = segment.resolvedEnd(duration: resolvedDuration)
+            let end = segmentEnd ?? .greatestFiniteMagnitude
+            guard position >= segment.startSeconds && position <= end else { continue }
+            
+            if let current = best {
+                if segment.db.priority < current.db.priority ||
+                    (segment.db.priority == current.db.priority && segment.confidence > current.confidence) {
+                    best = segment
                 }
-                return $0.db.priority < $1.db.priority
+            } else {
+                best = segment
             }
-            .first { segment in
-                let segmentEnd = segment.resolvedEnd(duration: resolvedDuration)
-                let end = segmentEnd ?? .greatestFiniteMagnitude
-                return position >= segment.startSeconds && position <= end
-            }
+        }
+        return best
     }
     
     private func makeSegments(from response: IntroDBResponse) -> [IntroDBSegment] {
@@ -231,16 +308,22 @@ private struct IntroDBResponse: Decodable {
         }
     }
     
-    let tmdbId: Int
+    let tvdbId: Int?
     let type: String?
+    let season: Int?
+    let episode: Int?
+    let groupDurationMs: Int?
     let intro: [RangeEntry]?
     let recap: [RangeEntry]?
     let credits: [RangeEntry]?
     let preview: [RangeEntry]?
     
     enum CodingKeys: String, CodingKey {
-        case tmdbId = "tmdb_id"
+        case tvdbId = "tvdb_id"
         case type
+        case season
+        case episode
+        case groupDurationMs = "group_duration_ms"
         case intro
         case recap
         case credits

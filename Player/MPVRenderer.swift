@@ -88,11 +88,13 @@ final class MPVRenderer {
     
     private var _isPaused = true
     private var _isLoading = false
+    private var _isBuffering = false
     private var _isRunning = false
     private var _isStopping = false
     private var _cachedPosition: Double = 0
     private var _cachedDuration: Double = 0
     private var _cachedSpeed: Double = 1.0
+    private var _cachedVolumePercent: Int = -1
     private var lastReportedPosition: Double = -1
     private var lastPositionReportTime: CFTimeInterval = 0
     
@@ -116,7 +118,7 @@ final class MPVRenderer {
     var isLoadingState: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _isLoading
+        return _isLoading || _isBuffering
     }
     
     var isRunningState: Bool {
@@ -134,6 +136,12 @@ final class MPVRenderer {
     private func setIsLoading(_ value: Bool) {
         stateLock.lock()
         _isLoading = value
+        stateLock.unlock()
+    }
+    
+    private func setIsBuffering(_ value: Bool) {
+        stateLock.lock()
+        _isBuffering = value
         stateLock.unlock()
     }
     
@@ -242,6 +250,7 @@ final class MPVRenderer {
         _isStopping = false
         _isPaused = true
         _isLoading = false
+        _isBuffering = false
         stateLock.unlock()
     }
     
@@ -263,7 +272,9 @@ final class MPVRenderer {
                 if event.event_id == MPV_EVENT_NONE { continue }
                 
                 guard let self else { break }
-                self.handleEvent(event)
+                autoreleasepool {
+                    self.handleEvent(event)
+                }
                 if event.event_id == MPV_EVENT_SHUTDOWN { break }
             }
         }
@@ -273,6 +284,10 @@ final class MPVRenderer {
     
     func load(url: URL, with preset: PlayerPreset, headers: [String: String]? = nil) {
         resetPositionThrottle()
+        stateLock.lock()
+        _cachedVolumePercent = -1
+        _isBuffering = false
+        stateLock.unlock()
         setIsLoading(true)
         notifyMain(didChangeLoading: true)
         
@@ -323,10 +338,16 @@ final class MPVRenderer {
         
         setOption(handle, name: "cache", value: "yes")
         setOption(handle, name: "cache-secs", value: "60")
-        setOption(handle, name: "cache-initial", value: "100")
+        
+        setOption(handle, name: "cache-initial", value: "2")
+        setOption(handle, name: "cache-on-disk", value: "no")
         setOption(handle, name: "demuxer-max-bytes", value: "64M")
+        
+        setOption(handle, name: "demuxer-max-back-bytes", value: "32M")
         setOption(handle, name: "demuxer-readahead-secs", value: "10")
         setOption(handle, name: "network-timeout", value: "20")
+        
+        setOption(handle, name: "audio-pitch-correction", value: "yes")
         
         setOption(handle, name: "terminal", value: "no")
         setOption(handle, name: "osc", value: "no")
@@ -422,6 +443,7 @@ final class MPVRenderer {
             ("time-pos", MPV_FORMAT_DOUBLE),
             ("pause", MPV_FORMAT_FLAG),
             ("speed", MPV_FORMAT_DOUBLE),
+            ("paused-for-cache", MPV_FORMAT_FLAG),
             ("track-list", MPV_FORMAT_NODE)
         ]
         
@@ -472,6 +494,7 @@ final class MPVRenderer {
             
         case MPV_EVENT_FILE_LOADED:
             setIsLoading(false)
+            setIsBuffering(false)
             resetPositionThrottle()
             let (subtitles, audio) = fetchTracks()
             notifyMain { [weak self] in
@@ -488,9 +511,9 @@ final class MPVRenderer {
             }
             
         case MPV_EVENT_PROPERTY_CHANGE:
-            if let namePointer = event.data?
-                .assumingMemoryBound(to: mpv_event_property.self).pointee.name {
-                refreshProperty(named: String(cString: namePointer))
+            if let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
+               let namePointer = property.name {
+                refreshProperty(named: String(cString: namePointer), property: property)
             }
             
         case MPV_EVENT_LOG_MESSAGE:
@@ -520,7 +543,18 @@ final class MPVRenderer {
     }
     
     private func handleEndFile(reason: mpv_end_file_reason, error: Int32) {
-        guard reason == MPV_END_FILE_REASON_ERROR else { return }
+        stateLock.lock()
+        let wasBuffering = _isBuffering
+        _isBuffering = false
+        let isLoading = _isLoading
+        stateLock.unlock()
+        
+        guard reason == MPV_END_FILE_REASON_ERROR else {
+            if wasBuffering, !isLoading {
+                notifyMain(didChangeLoading: false)
+            }
+            return
+        }
         
         let errorString = String(cString: mpv_error_string(error))
         Logger.shared.log("Playback failed: \(errorString)", type: "Error")
@@ -532,14 +566,10 @@ final class MPVRenderer {
         }
     }
     
-    private func refreshProperty(named name: String) {
-        guard let handle = mpv else { return }
-        
+    private func refreshProperty(named name: String, property: mpv_event_property) {
         switch name {
         case "duration":
-            var value = Double(0)
-            guard getProperty(handle: handle, name: name, format: MPV_FORMAT_DOUBLE, value: &value) >= 0,
-                  value.isFinite else { return }
+            guard let value = doubleValue(from: property), value.isFinite else { return }
             let position = cachedPlaybackState().position
             setCachedPosition(position, duration: value)
             notifyMain { [weak self] in
@@ -549,9 +579,7 @@ final class MPVRenderer {
             }
             
         case "time-pos":
-            var value = Double(0)
-            guard getProperty(handle: handle, name: name, format: MPV_FORMAT_DOUBLE, value: &value) >= 0,
-                  value.isFinite else { return }
+            guard let value = doubleValue(from: property), value.isFinite else { return }
             
             let state = cachedPlaybackState()
             let now = CACurrentMediaTime()
@@ -576,9 +604,7 @@ final class MPVRenderer {
             }
             
         case "pause":
-            var flag: Int32 = 0
-            guard getProperty(handle: handle, name: name, format: MPV_FORMAT_FLAG, value: &flag) >= 0 else { return }
-            let newPaused = flag != 0
+            guard let newPaused = flagValue(from: property) else { return }
             guard newPaused != isPausedState else { return }
             setIsPaused(newPaused)
             notifyMain { [weak self] in
@@ -587,13 +613,21 @@ final class MPVRenderer {
             }
             
         case "speed":
-            var value = Double(1)
-            if getProperty(handle: handle, name: name, format: MPV_FORMAT_DOUBLE, value: &value) >= 0 {
+            if let value = doubleValue(from: property) {
                 setCachedSpeed(value)
             }
             
+        case "paused-for-cache":
+            guard let buffering = flagValue(from: property) else { return }
+            stateLock.lock()
+            let changed = _isBuffering != buffering
+            if changed { _isBuffering = buffering }
+            stateLock.unlock()
+            guard changed else { return }
+            notifyMain(didChangeLoading: isLoadingState)
+            
         case "track-list":
-            let (subtitles, audio) = fetchTracks()
+            let (subtitles, audio) = propertyNode(from: property).map(makeTracks(from:)) ?? fetchTracks()
             notifyMain { [weak self] in
                 guard let self else { return }
                 self.delegate?.renderer(self, didUpdateSubtitleTracks: subtitles)
@@ -603,6 +637,21 @@ final class MPVRenderer {
         default:
             break
         }
+    }
+    
+    private func doubleValue(from property: mpv_event_property) -> Double? {
+        guard property.format == MPV_FORMAT_DOUBLE, let data = property.data else { return nil }
+        return data.assumingMemoryBound(to: Double.self).pointee
+    }
+    
+    private func flagValue(from property: mpv_event_property) -> Bool? {
+        guard property.format == MPV_FORMAT_FLAG, let data = property.data else { return nil }
+        return data.assumingMemoryBound(to: Int32.self).pointee != 0
+    }
+    
+    private func propertyNode(from property: mpv_event_property) -> mpv_node? {
+        guard property.format == MPV_FORMAT_NODE, let data = property.data else { return nil }
+        return data.assumingMemoryBound(to: mpv_node.self).pointee
     }
     
     // MARK: - Tracks
@@ -615,7 +664,10 @@ final class MPVRenderer {
         }
         guard status >= 0 else { return ([], []) }
         defer { mpv_free_node_contents(&node) }
-        
+        return makeTracks(from: node)
+    }
+    
+    private func makeTracks(from node: mpv_node) -> (subtitles: [SubtitleTrackInfo], audio: [AudioTrackInfo]) {
         guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list else { return ([], []) }
         
         var subtitles: [SubtitleTrackInfo] = []
@@ -784,6 +836,10 @@ final class MPVRenderer {
         return _cachedSpeed
     }
     
+    func setVideoEnabled(_ enabled: Bool) {
+        setProperty(name: "vid", value: enabled ? "auto" : "no")
+    }
+    
     // MARK: - Subtitles
     
     func setSubtitleVisible(_ visible: Bool) {
@@ -845,7 +901,15 @@ final class MPVRenderer {
     
     func setVolume(_ volume: Float) {
         let clamped = max(0, min(volume, 1))
-        setProperty(name: "volume", value: String(Int((clamped * 100).rounded())))
+        let percent = Int((clamped * 100).rounded())
+        
+        stateLock.lock()
+        let changed = _cachedVolumePercent != percent
+        if changed { _cachedVolumePercent = percent }
+        stateLock.unlock()
+        guard changed else { return }
+        
+        setProperty(name: "volume", value: String(percent))
     }
 }
 

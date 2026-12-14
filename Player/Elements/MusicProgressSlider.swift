@@ -73,7 +73,7 @@ struct MusicProgressSlider<T: BinaryFloatingPoint>: View {
                     ZStack(alignment: .center) {
                         ZStack(alignment: .center) {
                             Capsule()
-                                .fill(.ultraThinMaterial)
+                                .fill(Color.white.opacity(0.22))
                             
                             if !highlights.isEmpty {
                                 Canvas { context, size in
@@ -105,7 +105,7 @@ struct MusicProgressSlider<T: BinaryFloatingPoint>: View {
                             .mask(alignment: .leading) {
                                 Rectangle()
                                     .frame(width: max(bounds.size.width * CGFloat(localRealProgress + localTempProgress), 0))
-                                    .animation(isActive ? .none : .interpolatingSpring(stiffness: 100, damping: 15), value: localRealProgress)
+                                    .animation(isActive ? .none : .linear(duration: 0.12), value: localRealProgress)
                             }
                     }
                     

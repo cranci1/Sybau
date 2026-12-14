@@ -100,11 +100,14 @@ public final class ProgressManager {
     private var progressData: ProgressData = ProgressData()
     private let progressFileURL: URL
     private let saveThrottleInterval: TimeInterval = 5.0
+    
+    private let throttleLock = NSLock()
     private var throttleTask: Task<Void, Never>?
     private var isThrottleScheduled = false
     private var hasPendingChanges = false
     
     private let accessQueue = DispatchQueue(label: "com.sybau.progress-manager", attributes: .concurrent)
+    private let ioQueue = DispatchQueue(label: "com.sybau.progress-manager.io", qos: .utility)
     
     private static let documentsDirectory =
     FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -126,9 +129,7 @@ public final class ProgressManager {
         do {
             let data = try Data(contentsOf: progressFileURL)
             let decoded = try JSONDecoder().decode(ProgressData.self, from: data)
-            accessQueue.async(flags: .barrier) { [weak self] in
-                self?.progressData = decoded
-            }
+            progressData = decoded
             Logger.shared.log(
                 "Progress data loaded (\(decoded.movieProgress.count) movies, \(decoded.episodeProgress.count) episodes)", type: "Progress")
         } catch {
@@ -140,51 +141,75 @@ public final class ProgressManager {
         accessQueue.async(flags: .barrier) { [weak self] in
             guard let self else { return }
             let snapshot = self.progressData
-            do {
-                let data = try JSONEncoder().encode(snapshot)
-                try data.write(to: self.progressFileURL, options: .atomic)
-            } catch {
-                Logger.shared.log("Failed to save progress data: \(error.localizedDescription)", type: "Error")
+            let fileURL = self.progressFileURL
+            self.ioQueue.async {
+                Self.write(snapshot, to: fileURL)
             }
         }
     }
     
     private func saveProgressDataSync() {
         accessQueue.sync(flags: .barrier) {
-            let snapshot = self.progressData
-            do {
-                let data = try JSONEncoder().encode(snapshot)
-                try data.write(to: self.progressFileURL, options: .atomic)
-                Logger.shared.log("Progress data flushed successfully", type: "Progress")
-            } catch {
-                Logger.shared.log("Failed to flush progress data: \(error.localizedDescription)", type: "Error")
+            let snapshot = progressData
+            let fileURL = progressFileURL
+            ioQueue.async {
+                Self.write(snapshot, to: fileURL)
             }
+        }
+        ioQueue.sync {}
+        Logger.shared.log("Progress data flushed successfully", type: "Progress")
+    }
+    
+    private static func write(_ snapshot: ProgressData, to fileURL: URL) {
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            Logger.shared.log("Failed to save progress data: \(error.localizedDescription)", type: "Error")
         }
     }
     
     private func throttledSave() {
+        throttleLock.lock()
         hasPendingChanges = true
-        guard !isThrottleScheduled else { return }
+        guard !isThrottleScheduled else {
+            throttleLock.unlock()
+            return
+        }
         isThrottleScheduled = true
+        
         throttleTask = Task { [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: UInt64(self.saveThrottleInterval * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self.isThrottleScheduled = false
-            if self.hasPendingChanges {
-                self.hasPendingChanges = false
+            
+            if self.takePendingChangesForSave() {
                 self.saveProgressData()
             }
         }
+        throttleLock.unlock()
+    }
+    
+    private func takePendingChangesForSave() -> Bool {
+        throttleLock.lock()
+        defer { throttleLock.unlock() }
+        isThrottleScheduled = false
+        let shouldSave = hasPendingChanges
+        hasPendingChanges = false
+        return shouldSave
     }
     
     @discardableResult
     public func flushPendingSave() -> Bool {
+        throttleLock.lock()
         throttleTask?.cancel()
         throttleTask = nil
         isThrottleScheduled = false
-        guard hasPendingChanges else { return false }
+        let shouldSave = hasPendingChanges
         hasPendingChanges = false
+        throttleLock.unlock()
+        
+        guard shouldSave else { return false }
         saveProgressDataSync()
         return true
     }

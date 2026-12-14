@@ -293,6 +293,7 @@ public final class PlayerViewController: UIViewController {
     private var lastUIUpdateTime: TimeInterval = 0
     private var lastProgressPersistTime: TimeInterval = 0
     private var lastHighlightDuration: Double = -1
+    private weak var gradientLayer: CAGradientLayer?
     
     private var originalSpeed: Double = 1.0
     private var wasPlayingBeforeInterruption = false
@@ -301,7 +302,9 @@ public final class PlayerViewController: UIViewController {
     private var controlsVisible = true
     private var pendingSeekTime: Double?
     private var introDBSegments: [IntroDBSegment] = []
+    private var didFetchIntroDB = false
     private var activeSkipSegmentID: String?
+    private var videoDisabledForBackground = false
 #if !os(tvOS)
     private let holdHaptic = UIImpactFeedbackGenerator(style: .medium)
     private let skipHaptic = UIImpactFeedbackGenerator(style: .light)
@@ -348,6 +351,7 @@ public final class PlayerViewController: UIViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleAudioInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAudioRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
         subscribeToSubtitleSettings()
     }
     
@@ -379,11 +383,10 @@ public final class PlayerViewController: UIViewController {
     
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        guard let gradient = gradientLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let grad = controlsOverlayView.layer.sublayers?.first(where: { $0.name == "gradientLayer" }) {
-            grad.frame = controlsOverlayView.bounds
-        }
+        gradient.frame = controlsOverlayView.bounds
         CATransaction.commit()
     }
     
@@ -404,7 +407,12 @@ public final class PlayerViewController: UIViewController {
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+#if os(tvOS)
+            let options: AVAudioSession.CategoryOptions = [.allowAirPlay]
+#else
+            let options: AVAudioSession.CategoryOptions = [.allowAirPlay, .allowBluetoothA2DP]
+#endif
+            try session.setCategory(.playback, mode: .moviePlayback, options: options)
             try session.setActive(true)
         } catch {
             Logger.shared.log("Failed to configure audio session: \(error.localizedDescription)", type: "Warn")
@@ -437,6 +445,7 @@ public final class PlayerViewController: UIViewController {
         currentSubtitleIndex = 0
         activeSkipSegmentID = nil
         introDBSegments = []
+        didFetchIntroDB = false
         progressModel.highlights = []
         progressModel.position = 0
         progressModel.duration = 1
@@ -454,7 +463,6 @@ public final class PlayerViewController: UIViewController {
         renderer.load(url: url, with: preset, headers: headers)
         if let info = mediaInfo {
             prepareSeekToLastPosition(for: info)
-            fetchIntroDBSegments(for: info)
             updateMediaInfoUI(for: info)
         }
         if let subs = initialSubtitles, !subs.isEmpty {
@@ -613,8 +621,9 @@ public final class PlayerViewController: UIViewController {
             UIColor.black.withAlphaComponent(0.5).cgColor,
             UIColor.black.withAlphaComponent(0.5).cgColor
         ]
-        gradientLayer.locations = [0.0, 0.2, 0.8, 1.0]
+        gradientLayer.locations = [0.0, 1.0]
         controlsOverlayView.layer.insertSublayer(gradientLayer, at: 0)
+        self.gradientLayer = gradientLayer
     }
     
     private func setupActions() {
@@ -628,8 +637,22 @@ public final class PlayerViewController: UIViewController {
         
         setupMoreButtonMenu()
         
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(containerDoubleTapped(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        videoContainer.addGestureRecognizer(doubleTap)
+        
         let tap = UITapGestureRecognizer(target: self, action: #selector(containerTapped))
+        tap.require(toFail: doubleTap)
+        tap.cancelsTouchesInView = false
         videoContainer.addGestureRecognizer(tap)
+        
+        centerPlayPauseButton.accessibilityLabel = "Play"
+        closeButton.accessibilityLabel = "Close player"
+        pipButton.accessibilityLabel = "Picture in Picture"
+        subtitleButton.accessibilityLabel = "Subtitles"
+        moreButton.accessibilityLabel = "More options"
+        centerPlayPauseButton.accessibilityHint = "Toggles playback"
     }
     
     private func setupHoldGesture() {
@@ -644,6 +667,7 @@ public final class PlayerViewController: UIViewController {
         let speedActions = speedOptions.map { speed in
             UIAction(title: "\(speed)x", state: currentSpeed == speed ? .on : .off) { [weak self] _ in
                 self?.renderer.setSpeed(speed)
+                self?.setupMoreButtonMenu()
             }
         }
         let speedMenu = UIMenu(title: "Playback Speed", image: UIImage(systemName: "speedometer"), children: speedActions)
@@ -696,6 +720,7 @@ public final class PlayerViewController: UIViewController {
                         onEditingChanged: { _ in }
                     )
                     .frame(width: 96, height: 20)
+                    .accessibilityLabel("Volume")
                     
                     Image(systemName: volume <= 0 ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"))
                         .font(.system(size: 14, weight: .semibold))
@@ -855,6 +880,8 @@ public final class PlayerViewController: UIViewController {
         let cfg = UIImage.SymbolConfiguration(pointSize: 32, weight: .semibold)
         skipBackwardButton.setImage(UIImage(systemName: "gobackward\(suffix)", withConfiguration: cfg), for: .normal)
         skipForwardButton.setImage(UIImage(systemName: "goforward\(suffix)", withConfiguration: cfg), for: .normal)
+        skipBackwardButton.accessibilityLabel = "Skip back \(interval) seconds"
+        skipForwardButton.accessibilityLabel = "Skip forward \(interval) seconds"
     }
     
     @objc private func skipBackwardTapped() {
@@ -892,6 +919,7 @@ public final class PlayerViewController: UIViewController {
             let name = isPaused ? "play.fill" : "pause.fill"
             
             self.centerPlayPauseButton.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
+            self.centerPlayPauseButton.accessibilityLabel = isPaused ? "Play" : "Pause"
             
             if !self.centerPlayPauseButton.isHidden {
                 UIView.animate(withDuration: 0.2, delay: 0, options: .curveEaseInOut) {
@@ -907,12 +935,24 @@ public final class PlayerViewController: UIViewController {
     }
     
     @objc private func containerTapped() {
-        controlsVisible ? hideControls() : showControlsTemporarily()
+        controlsVisible ? hideControls(force: true) : showControlsTemporarily()
+    }
+    
+    @objc private func containerDoubleTapped(_ gesture: UITapGestureRecognizer) {
+        let isForward = gesture.location(in: videoContainer).x >= videoContainer.bounds.midX
+        let interval = skipInterval
+        renderer.seek(by: isForward ? interval : -interval)
+        showControlsTemporarily()
+#if !os(tvOS)
+        skipHaptic.impactOccurred()
+#endif
+        animateButtonTap(isForward ? skipForwardButton : skipBackwardButton)
     }
     
     private func showControlsIfNeeded() {
         guard !controlsVisible else { return }
         controlsVisible = true
+        syncProgressModelWithCachedPosition()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
@@ -924,6 +964,7 @@ public final class PlayerViewController: UIViewController {
     private func showControlsTemporarily() {
         controlsHideWorkItem?.cancel()
         controlsVisible = true
+        syncProgressModelWithCachedPosition()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
@@ -935,8 +976,16 @@ public final class PlayerViewController: UIViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
     
-    private func hideControls() {
+    private func syncProgressModelWithCachedPosition() {
+        guard !isSeeking, cachedPosition.isFinite, cachedPosition >= 0 else { return }
+        if progressModel.position != cachedPosition {
+            progressModel.position = cachedPosition
+        }
+    }
+    
+    private func hideControls(force: Bool = false) {
         controlsHideWorkItem?.cancel()
+        guard force || (!isSeeking && !renderer.isPausedState && !renderer.isLoadingState) else { return }
         controlsVisible = false
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -970,10 +1019,6 @@ public final class PlayerViewController: UIViewController {
         if !subtitleButton.isHidden {
             subtitleButton.alpha = alpha
             subtitleButton.isUserInteractionEnabled = interactive
-        }
-        if !skipSegmentButton.isHidden {
-            skipSegmentButton.alpha = alpha
-            skipSegmentButton.isUserInteractionEnabled = interactive
         }
     }
     
@@ -1021,11 +1066,20 @@ public final class PlayerViewController: UIViewController {
                 self.updateProgressHighlights(duration: duration)
             }
             
-            if !isSeeking {
+            if controlsVisible, !isSeeking, self.progressModel.position != position {
                 self.progressModel.position = position
             }
-            self.progressModel.duration = max(duration, 1.0)
+            
+            let clampedDuration = max(duration, 1.0)
+            if self.progressModel.duration != clampedDuration {
+                self.progressModel.duration = clampedDuration
+            }
             self.updateActiveSkipSegment(at: position, duration: duration)
+            
+            if !self.didFetchIntroDB, duration.isFinite, duration > 0, let info = self.mediaInfo {
+                self.didFetchIntroDB = true
+                self.fetchIntroDBSegments(for: info, durationMs: Int((duration * 1000).rounded()))
+            }
             
             if self.pipController?.isPictureInPictureActive == true {
                 self.pipController?.invalidatePlaybackState()
@@ -1059,8 +1113,8 @@ public final class PlayerViewController: UIViewController {
         }
     }
     
-    private func fetchIntroDBSegments(for info: MediaInfo) {
-        IntroDBService.shared.fetchSegments(for: info) { [weak self] result in
+    private func fetchIntroDBSegments(for info: MediaInfo, durationMs: Int?) {
+        IntroDBService.shared.fetchSegments(for: info, durationMs: durationMs) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let segments):
@@ -1093,6 +1147,8 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func updateActiveSkipSegment(at position: Double, duration: Double) {
+        if introDBSegments.isEmpty && activeSkipSegmentID == nil { return }
+        
         let active = currentActiveSegment(at: position, duration: duration)
         let newID = active?.id
         guard newID != activeSkipSegmentID else { return }
@@ -1128,6 +1184,10 @@ public final class PlayerViewController: UIViewController {
     }
     
     @objc private func userDefaultsDidChange() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.userDefaultsDidChange() }
+            return
+        }
         renderer.applySubtitleStyle(currentSubtitleStyle())
         renderer.setSubtitleVisible(subtitleIsVisible)
         updateSubtitleButtonAppearance()
@@ -1488,11 +1548,15 @@ extension PlayerViewController: PiPControllerDelegate {
     
     public func pipControllerDidStart(_ c: PiPController) { }
     
-    public func pipControllerDidFailToStart(_ c: PiPController) { }
+    public func pipControllerDidFailToStart(_ c: PiPController) {
+        stopVideoIfBackgrounded()
+    }
     
     public func pipControllerWillStop(_ c: PiPController) {}
     
-    public func pipControllerDidStop(_ c: PiPController) { }
+    public func pipControllerDidStop(_ c: PiPController) {
+        stopVideoIfBackgrounded()
+    }
     
     public func pipController(_ c: PiPController, restoreUserInterfaceForStop handler: @escaping (Bool) -> Void) {
         if presentedViewController != nil {
@@ -1517,7 +1581,9 @@ extension PlayerViewController: PiPControllerDelegate {
     }
     
     public func pipControllerIsPlaying(_ c: PiPController) -> Bool { !renderer.isPausedState }
+    
     public func pipControllerDuration(_ c: PiPController) -> Double { cachedDuration }
+    
     public func pipControllerCurrentTime(_ c: PiPController) -> Double { cachedPosition }
     
     @objc private func appWillResignActive() {
@@ -1528,14 +1594,42 @@ extension PlayerViewController: PiPControllerDelegate {
     @objc private func appDidEnterBackground() {
         persistProgress(position: cachedPosition, duration: cachedDuration, force: true)
         ProgressManager.shared.flushPendingSave()
-        guard let pip = pipController,
-              pip.isPictureInPictureSupported,
-              !pip.isPictureInPictureActive else { return }
-        pip.startPictureInPicture()
+        
+        if let pip = pipController,
+           pip.isPictureInPictureSupported,
+           !pip.isPictureInPictureActive {
+            pip.startPictureInPicture()
+            return
+        }
+        
+        if pipController?.isPictureInPictureActive != true {
+            renderer.setVideoEnabled(false)
+            videoDisabledForBackground = true
+        }
     }
     
     @objc private func appDidBecomeActive() {
         pipController?.cancelPendingStart()
+        if videoDisabledForBackground {
+            videoDisabledForBackground = false
+            renderer.setVideoEnabled(true)
+        }
+    }
+    
+    private func stopVideoIfBackgrounded() {
+        guard UIApplication.shared.applicationState != .active,
+              !videoDisabledForBackground else { return }
+        renderer.setVideoEnabled(false)
+        videoDisabledForBackground = true
+    }
+    
+    @objc private func handleAudioRouteChange(_ note: Notification) {
+        guard let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+        
+        if reason == .oldDeviceUnavailable, !renderer.isPausedState {
+            renderer.pausePlayback()
+        }
     }
     
     @objc private func handleAudioInterruption(_ note: Notification) {

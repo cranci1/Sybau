@@ -379,12 +379,16 @@ public final class ProgressSyncManager: NSObject, ObservableObject {
     }
     
     public func pushMovieProgress(tmdbId: Int, title: String, progress: Double) {
+        guard isTraktLoggedIn || isAniListLoggedIn else { return }
+        guard traktSyncEnabled || aniListSyncEnabled else { return }
         Task {
             await pushToProviders(movieId: tmdbId, title: title, progress: progress)
         }
     }
     
     public func pushEpisodeProgress(showId: Int, showTitle: String?, seasonNumber: Int, episodeNumber: Int, progress: Double) {
+        guard isTraktLoggedIn || isAniListLoggedIn else { return }
+        guard traktSyncEnabled || aniListSyncEnabled else { return }
         Task {
             await pushToProviders(showId: showId, showTitle: showTitle, seasonNumber: seasonNumber, episodeNumber: episodeNumber, progress: progress)
         }
@@ -395,7 +399,7 @@ public final class ProgressSyncManager: NSObject, ObservableObject {
         let safeProgress = min(max(progress, 0), 1)
         let identifier = "movie_\(movieId)"
         
-        if traktSyncEnabled {
+        if traktSyncEnabled, isTraktLoggedIn {
             await attemptPush(
                 provider: .trakt, identifier: identifier, progress: safeProgress,
                 pending: PendingPush(
@@ -407,7 +411,7 @@ public final class ProgressSyncManager: NSObject, ObservableObject {
             )
         }
         
-        if aniListSyncEnabled {
+        if aniListSyncEnabled, isAniListLoggedIn {
             await attemptPush(
                 provider: .anilist, identifier: identifier, progress: safeProgress,
                 pending: PendingPush(
@@ -425,7 +429,7 @@ public final class ProgressSyncManager: NSObject, ObservableObject {
         let safeProgress = min(max(progress, 0), 1)
         let identifier = "episode_\(showId)_\(seasonNumber)_\(episodeNumber)"
         
-        if traktSyncEnabled {
+        if traktSyncEnabled, isTraktLoggedIn {
             await attemptPush(
                 provider: .trakt, identifier: identifier, progress: safeProgress,
                 pending: PendingPush(
@@ -437,7 +441,7 @@ public final class ProgressSyncManager: NSObject, ObservableObject {
             )
         }
         
-        if aniListSyncEnabled, let showTitle, !showTitle.isEmpty {
+        if aniListSyncEnabled, isAniListLoggedIn, let showTitle, !showTitle.isEmpty {
             await attemptPush(
                 provider: .anilist, identifier: identifier, progress: safeProgress,
                 pending: PendingPush(
