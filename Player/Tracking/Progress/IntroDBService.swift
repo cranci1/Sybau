@@ -245,7 +245,7 @@ public final class IntroDBService {
         for segment in segments {
             let segmentEnd = segment.resolvedEnd(duration: resolvedDuration)
             let end = segmentEnd ?? .greatestFiniteMagnitude
-            guard position >= segment.startSeconds && position <= end else { continue }
+            guard position >= segment.startSeconds && position < end else { continue }
             
             if let current = best {
                 if segment.db.priority < current.db.priority ||

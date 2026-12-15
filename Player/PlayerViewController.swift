@@ -4,9 +4,8 @@
 //
 
 import UIKit
-import SwiftUI
-import AVFoundation
 import AVKit
+import AVFoundation
 
 #if os(tvOS)
 import TVUIKit
@@ -31,15 +30,32 @@ public final class PlayerViewController: UIViewController {
     
     // MARK: - Controls
     
-    private let centerPlayPauseButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 44, weight: .semibold)
-        b.setImage(UIImage(systemName: "play.fill", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.backgroundColor = .clear
-        return b
+    private let controls = PlaybackControls(frame: .zero)
+    private var timeline = PlaybackTimeline()
+    private var ready = false
+    private var fillingScreen = false
+    private var subtitleDelay = 0.0
+    private var audioDelay = 0.0
+    private var feedbackWorkItem: DispatchWorkItem?
+    private var loadID = UUID()
+    
+    private let feedback: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .monospacedDigitSystemFont(ofSize: 17 * PlaybackControls.scale, weight: .semibold)
+        label.textColor = .white
+        label.textAlignment = .center
+        label.backgroundColor = UIColor(white: 0.07, alpha: 0.85)
+        label.layer.cornerRadius = 16
+        label.layer.cornerCurve = .continuous
+        label.clipsToBounds = true
+        label.alpha = 0
+        return label
     }()
+    
+    private let failureMessage = UILabel()
+    private let retryButton = UIButton(type: .system)
+    private let failureView = UIStackView()
     
     private let loadingIndicator: UIActivityIndicatorView = {
         let v = UIActivityIndicatorView(style: .large)
@@ -48,149 +64,6 @@ public final class PlayerViewController: UIViewController {
         v.color = .white
         v.alpha = 0.0
         return v
-    }()
-    
-    private let controlsOverlayView: UIView = {
-        let v = UIView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.backgroundColor = .clear
-        v.alpha = 0.0
-        v.isUserInteractionEnabled = false
-        return v
-    }()
-    
-    private lazy var errorBanner: UIView = {
-        let container = UIView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.backgroundColor = UIColor { trait in
-            trait.userInterfaceStyle == .dark
-            ? UIColor(red: 0.85, green: 0.15, blue: 0.15, alpha: 0.95)
-            : UIColor(red: 0.90, green: 0.17, blue: 0.17, alpha: 0.98)
-        }
-        container.layer.cornerRadius = 10
-        container.clipsToBounds = true
-        container.alpha = 0.0
-        
-        let icon = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill"))
-        icon.tintColor = .white
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        
-        let label = UILabel()
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.textColor = .white
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.numberOfLines = 2
-        label.tag = 101
-        
-        let btn = UIButton(type: .system)
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        btn.setTitle("View Logs", for: .normal)
-        btn.setTitleColor(.white, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        btn.backgroundColor = UIColor(white: 1.0, alpha: 0.12)
-        btn.layer.cornerRadius = 6
-        
-        if #available(iOS 15.0, tvOS 15.0, *) {
-            var config = UIButton.Configuration.plain()
-            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
-            btn.configuration = config
-        }
-        btn.addTarget(self, action: #selector(viewLogsTapped), for: .touchUpInside)
-        
-        container.addSubview(icon)
-        container.addSubview(label)
-        container.addSubview(btn)
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            icon.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 20),
-            icon.heightAnchor.constraint(equalToConstant: 20),
-            
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            label.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
-            
-            btn.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 12),
-            btn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            btn.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-        ])
-        return container
-    }()
-    
-    private let closeButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
-        b.setImage(UIImage(systemName: "xmark", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.alpha = 0.0
-        return b
-    }()
-    
-    private let pipButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
-        b.setImage(UIImage(systemName: "pip.enter", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.alpha = 0.0
-        return b
-    }()
-    
-    private let volumeContainer: UIView = {
-        let v = UIView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.backgroundColor = .clear
-        return v
-    }()
-    private var volumeHostingController: UIHostingController<AnyView>?
-    
-    private let skipBackwardButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 36, weight: .semibold)
-        b.setImage(UIImage(systemName: "gobackward.10", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.backgroundColor = .clear
-        b.layer.cornerRadius = 22
-        b.alpha = 0.0
-        return b
-    }()
-    
-    private let skipForwardButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 36, weight: .semibold)
-        b.setImage(UIImage(systemName: "goforward.10", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.backgroundColor = .clear
-        b.layer.cornerRadius = 22
-        b.alpha = 0.0
-        return b
-    }()
-    
-    private let speedIndicatorLabel: UILabel = {
-        let l = UILabel()
-        l.translatesAutoresizingMaskIntoConstraints = false
-        l.textColor = .white
-        l.font = .systemFont(ofSize: 16, weight: .semibold)
-        l.textAlignment = .center
-        l.backgroundColor = UIColor(white: 0.2, alpha: 0.8)
-        l.layer.cornerRadius = 20
-        l.clipsToBounds = true
-        l.alpha = 0.0
-        return l
-    }()
-    
-    private let subtitleButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        b.setImage(UIImage(systemName: "captions.bubble", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.alpha = 0.0
-        b.isHidden = true
-        b.showsMenuAsPrimaryAction = true
-        return b
     }()
     
     private let skipSegmentButton: UIButton = {
@@ -213,53 +86,6 @@ public final class PlayerViewController: UIViewController {
         return b
     }()
     
-    private let subtitleLabel: UILabel = {
-        let l = UILabel()
-        l.translatesAutoresizingMaskIntoConstraints = false
-        l.textColor = UIColor.white.withAlphaComponent(0.8)
-        l.font = .systemFont(ofSize: 14, weight: .medium)
-        l.numberOfLines = 1
-        l.alpha = 0.0
-        return l
-    }()
-    
-    private let titleLabel: UILabel = {
-        let l = UILabel()
-        l.translatesAutoresizingMaskIntoConstraints = false
-        l.textColor = .white
-        l.font = .systemFont(ofSize: 20, weight: .bold)
-        l.numberOfLines = 1
-        l.alpha = 0.0
-        return l
-    }()
-    
-    private let moreButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        b.setImage(UIImage(systemName: "ellipsis.circle", withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.alpha = 0.0
-        return b
-    }()
-    
-    private let progressContainer: UIView = {
-        let v = UIView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.backgroundColor = .clear
-        return v
-    }()
-    
-    private var progressHostingController: UIHostingController<AnyView>?
-    private var lastHostedDuration: Double = 0
-    
-    class ProgressModel: ObservableObject {
-        @Published var position: Double = 0
-        @Published var duration: Double = 1
-        @Published var highlights: [ProgressHighlight] = []
-    }
-    private var progressModel = ProgressModel()
-    
     // MARK: - Renderer & state
     
     private lazy var renderer: MPVRenderer = {
@@ -271,8 +97,8 @@ public final class PlayerViewController: UIViewController {
     private var initialURL: URL?
     private var isSeeking = false
     public var mediaInfo: MediaInfo?
-    private var cachedDuration: Double = 0
-    private var cachedPosition: Double = 0
+    private var cachedDuration: Double { timeline.duration }
+    private var cachedPosition: Double { timeline.position }
     private var initialSubtitles: [String]?
     private var initialPreset: PlayerPreset?
     private var pipController: PiPController?
@@ -286,20 +112,20 @@ public final class PlayerViewController: UIViewController {
     private var subtitleURLs: [String] = []
     private var currentSubtitleIndex: Int = 0
     private var pendingSubtitleURLs: [String]?
-    private var embeddedSubtitleTracks: [SubtitleTrackInfo] = []
+    private var embeddedSubtitleTracks: [MediaTrack] = []
+    private var externalTrackIDs: [Int: Int] = [:]
     private var currentSubtitleSource: SubtitleSource?
-    private var audioTracks: [AudioTrackInfo] = []
+    private var audioTracks: [MediaTrack] = []
     private var currentAudioTrackID: Int?
-    private var lastUIUpdateTime: TimeInterval = 0
     private var lastProgressPersistTime: TimeInterval = 0
     private var lastHighlightDuration: Double = -1
-    private weak var gradientLayer: CAGradientLayer?
     
-    private var originalSpeed: Double = 1.0
+    private var originalSpeed: Double?
     private var wasPlayingBeforeInterruption = false
-    private var holdGesture: UILongPressGestureRecognizer?
     private var controlsHideWorkItem: DispatchWorkItem?
     private var controlsVisible = true
+    private var isAdjustingVolume = false
+    private var idleTimerBeforePlayback: Bool?
     private var pendingSeekTime: Double?
     private var introDBSegments: [IntroDBSegment] = []
     private var didFetchIntroDB = false
@@ -322,21 +148,11 @@ public final class PlayerViewController: UIViewController {
 #endif
         setupLayout()
         setupActions()
-        setupHoldGesture()
         configureAudioSession()
-        
-        NotificationCenter.default.addObserver(self, selector: #selector(handleLoggerNotification(_:)), name: NSNotification.Name("LoggerNotification"), object: nil)
-        
-        do {
-            try renderer.start()
-        } catch {
-            Logger.shared.log("Failed to start MPV renderer: \(error)", type: "Error")
-            presentStartupErrorAlert(message: "Failed to start renderer: \(error)")
-        }
         
         pipController = PiPController(metalLayer: primaryRenderView.displayLayer)
         pipController?.delegate = self
-        pipButton.isHidden = !(pipController?.isPictureInPictureSupported ?? false)
+        controls.pip.isHidden = !(pipController?.isPictureInPictureSupported ?? false)
         
         showControlsTemporarily()
         
@@ -344,21 +160,20 @@ public final class PlayerViewController: UIViewController {
             load(url: url, preset: preset, headers: initialHeaders)
         }
         
-        installProgressHostingControllerIfNeeded()
-        installVolumeHostingControllerIfNeeded()
-        
         NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleAudioInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleAudioRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(showControlsTemporarily), name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
         subscribeToSubtitleSettings()
     }
     
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        view.bringSubviewToFront(errorBanner)
+        idleTimerBeforePlayback = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
+        becomeFirstResponder()
     }
     
 #if !os(tvOS)
@@ -375,19 +190,15 @@ public final class PlayerViewController: UIViewController {
     
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        UIApplication.shared.isIdleTimerDisabled = false
+        endHoldSpeed()
+        if let previous = idleTimerBeforePlayback {
+            UIApplication.shared.isIdleTimerDisabled = previous
+            idleTimerBeforePlayback = nil
+        }
+        resignFirstResponder()
 #if !os(tvOS)
         setNeedsStatusBarAppearanceUpdate()
 #endif
-    }
-    
-    public override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        guard let gradient = gradientLayer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradient.frame = controlsOverlayView.bounds
-        CATransaction.commit()
     }
     
     deinit {
@@ -395,11 +206,6 @@ public final class PlayerViewController: UIViewController {
         renderer.stop()
         NotificationCenter.default.removeObserver(self)
         ProgressManager.shared.flushPendingSave()
-        if Thread.isMainThread {
-            UIApplication.shared.isIdleTimerDisabled = false
-        } else {
-            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
-        }
     }
     
     // MARK: - Audio session
@@ -437,8 +243,23 @@ public final class PlayerViewController: UIViewController {
     func load(url: URL, preset: PlayerPreset, headers: [String: String]? = nil) {
         pipController?.cancelPendingStart()
         
+        loadID = UUID()
+        initialURL = url
+        initialPreset = preset
+        initialHeaders = headers
+        ready = false
+        timeline = PlaybackTimeline()
+        failureView.isHidden = true
+        controls.transport.isHidden = false
+        controls.timeline.highlights = []
+        controls.metadata.isHidden = false
+        controls.timeline.isHidden = false
+        controls.title.text = preset.title.isEmpty ? url.deletingPathExtension().lastPathComponent : preset.title
+        controls.detail.text = preset.stream?.note
+        controls.setNeedsLayout()
         subtitleURLs = []
         embeddedSubtitleTracks = []
+        externalTrackIDs = [:]
         audioTracks = []
         currentSubtitleSource = nil
         currentAudioTrackID = nil
@@ -446,21 +267,14 @@ public final class PlayerViewController: UIViewController {
         activeSkipSegmentID = nil
         introDBSegments = []
         didFetchIntroDB = false
-        progressModel.highlights = []
-        progressModel.position = 0
-        progressModel.duration = 1
         lastProgressPersistTime = 0
         lastHighlightDuration = -1
-        lastUIUpdateTime = 0
         pendingSeekTime = nil
         pendingSubtitleURLs = nil
-        cachedDuration = 0
-        cachedPosition = 0
-        subtitleButton.isHidden = true
+        controls.subtitles.isHidden = true
         skipSegmentButton.isHidden = true
         skipSegmentButton.alpha = 0
         
-        renderer.load(url: url, with: preset, headers: headers)
         if let info = mediaInfo {
             prepareSeekToLastPosition(for: info)
             updateMediaInfoUI(for: info)
@@ -468,16 +282,25 @@ public final class PlayerViewController: UIViewController {
         if let subs = initialSubtitles, !subs.isEmpty {
             pendingSubtitleURLs = subs
         }
+        updateSeekControls()
+        setupMoreButtonMenu()
+        do {
+            try renderer.start()
+            renderer.load(url: url, with: preset, headers: headers)
+        } catch {
+            Logger.shared.log("Failed to start MPV renderer: \(error)", type: "Error")
+            showFailure("The video renderer could not start.")
+        }
     }
     
     private func updateMediaInfoUI(for info: MediaInfo) {
         switch info {
         case .movie(_, let title):
-            subtitleLabel.text = "Movie"
-            titleLabel.text = title
+            controls.detail.text = "Movie"
+            controls.title.text = title
         case .episode(_, let showTitle, let season, let episode):
-            subtitleLabel.text = String(format: "S%d E%d", season, episode)
-            titleLabel.text = showTitle ?? "Episode \(episode)"
+            controls.detail.text = String(format: "S%d E%d", season, episode)
+            controls.title.text = showTitle ?? "Episode \(episode)"
         }
     }
     
@@ -489,7 +312,7 @@ public final class PlayerViewController: UIViewController {
         case .episode(let showId, _, let season, let episode):
             lastPlayedTime = ProgressManager.shared.getEpisodeCurrentTime(showId: showId, seasonNumber: season, episodeNumber: episode)
         }
-        guard lastPlayedTime != 0 else { return }
+        guard lastPlayedTime.isFinite, lastPlayedTime > 0 else { return }
         
         let progress: Double
         switch info {
@@ -504,169 +327,135 @@ public final class PlayerViewController: UIViewController {
     
     private func setupLayout() {
         view.addSubview(videoContainer)
-        videoContainer.addSubview(primaryRenderView)
-        view.addSubview(errorBanner)
-        videoContainer.addSubview(controlsOverlayView)
-        setupGradientOverlay()
+        for surface in [videoContainer, primaryRenderView, controls] {
+            if surface !== videoContainer { videoContainer.addSubview(surface) }
+            NSLayoutConstraint.activate([
+                surface.topAnchor.constraint(equalTo: view.topAnchor),
+                surface.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                surface.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+        }
         
-        videoContainer.addSubview(loadingIndicator)
-        videoContainer.addSubview(centerPlayPauseButton)
-        videoContainer.addSubview(progressContainer)
-        
-        videoContainer.addSubview(closeButton)
-        videoContainer.addSubview(pipButton)
-        
-        videoContainer.addSubview(volumeContainer)
-        
-        videoContainer.addSubview(skipBackwardButton)
-        videoContainer.addSubview(skipForwardButton)
-        videoContainer.addSubview(speedIndicatorLabel)
-        videoContainer.addSubview(subtitleButton)
-        videoContainer.addSubview(skipSegmentButton)
-        
-        videoContainer.addSubview(subtitleLabel)
-        videoContainer.addSubview(titleLabel)
-        videoContainer.addSubview(moreButton)
-        
+        [loadingIndicator, feedback, skipSegmentButton, failureView].forEach(videoContainer.addSubview)
+        loadingIndicator.accessibilityLabel = "Buffering"
+        let scale = PlaybackControls.scale
+        let guide = view.safeAreaLayoutGuide
+        failureView.translatesAutoresizingMaskIntoConstraints = false
+        failureView.axis = .vertical
+        failureView.spacing = 14 * scale
+        failureView.alignment = .center
+        failureView.isHidden = true
+        failureMessage.numberOfLines = 2
+        failureMessage.textAlignment = .center
+        failureMessage.textColor = .white
+        failureMessage.font = .systemFont(ofSize: 17 * scale, weight: .semibold)
+        retryButton.configuration = .filled()
+        retryButton.setTitle("Try Again", for: .normal)
+        let logsButton = UIButton(type: .system)
+        logsButton.setTitle("View Logs", for: .normal)
+        logsButton.tintColor = .white
+        logsButton.addTarget(self, action: #selector(viewLogsTapped), for: .primaryActionTriggered)
+        let buttons = UIStackView(arrangedSubviews: [retryButton, logsButton])
+        buttons.spacing = 24 * scale
+        [failureMessage, buttons].forEach(failureView.addArrangedSubview)
         NSLayoutConstraint.activate([
-            videoContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            videoContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            videoContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            videoContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            
-            primaryRenderView.topAnchor.constraint(equalTo: videoContainer.topAnchor),
-            primaryRenderView.leadingAnchor.constraint(equalTo: videoContainer.leadingAnchor),
-            primaryRenderView.trailingAnchor.constraint(equalTo: videoContainer.trailingAnchor),
-            primaryRenderView.bottomAnchor.constraint(equalTo: videoContainer.bottomAnchor),
-            
-            controlsOverlayView.topAnchor.constraint(equalTo: videoContainer.topAnchor),
-            controlsOverlayView.leadingAnchor.constraint(equalTo: videoContainer.leadingAnchor),
-            controlsOverlayView.trailingAnchor.constraint(equalTo: videoContainer.trailingAnchor),
-            controlsOverlayView.bottomAnchor.constraint(equalTo: videoContainer.bottomAnchor),
-            
-            errorBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            errorBanner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            errorBanner.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.92),
-            errorBanner.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
-            
-            progressContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            progressContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            progressContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
-            progressContainer.heightAnchor.constraint(equalToConstant: 46),
-            
-            closeButton.leadingAnchor.constraint(equalTo: progressContainer.leadingAnchor, constant: 4),
-            closeButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
-            closeButton.widthAnchor.constraint(equalToConstant: 36),
-            closeButton.heightAnchor.constraint(equalToConstant: 36),
-            
-            pipButton.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 12),
-            pipButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            pipButton.widthAnchor.constraint(equalToConstant: 36),
-            pipButton.heightAnchor.constraint(equalToConstant: 36),
-            
-            volumeContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            volumeContainer.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            volumeContainer.widthAnchor.constraint(equalToConstant: 130),
-            volumeContainer.heightAnchor.constraint(equalToConstant: 20),
-            
-            centerPlayPauseButton.centerXAnchor.constraint(equalTo: videoContainer.centerXAnchor),
-            centerPlayPauseButton.centerYAnchor.constraint(equalTo: videoContainer.centerYAnchor),
-            centerPlayPauseButton.widthAnchor.constraint(equalToConstant: 56),
-            centerPlayPauseButton.heightAnchor.constraint(equalToConstant: 56),
-            
-            loadingIndicator.centerXAnchor.constraint(equalTo: centerPlayPauseButton.centerXAnchor),
-            loadingIndicator.centerYAnchor.constraint(equalTo: centerPlayPauseButton.centerYAnchor),
-            
-            skipBackwardButton.centerYAnchor.constraint(equalTo: centerPlayPauseButton.centerYAnchor),
-            skipBackwardButton.trailingAnchor.constraint(equalTo: centerPlayPauseButton.leadingAnchor, constant: -24),
-            skipBackwardButton.widthAnchor.constraint(equalToConstant: 44),
-            skipBackwardButton.heightAnchor.constraint(equalToConstant: 44),
-            
-            skipForwardButton.centerYAnchor.constraint(equalTo: centerPlayPauseButton.centerYAnchor),
-            skipForwardButton.leadingAnchor.constraint(equalTo: centerPlayPauseButton.trailingAnchor, constant: 24),
-            skipForwardButton.widthAnchor.constraint(equalToConstant: 44),
-            skipForwardButton.heightAnchor.constraint(equalToConstant: 44),
-            
-            speedIndicatorLabel.topAnchor.constraint(equalTo: videoContainer.safeAreaLayoutGuide.topAnchor, constant: 20),
-            speedIndicatorLabel.centerXAnchor.constraint(equalTo: videoContainer.centerXAnchor),
-            speedIndicatorLabel.widthAnchor.constraint(equalToConstant: 100),
-            speedIndicatorLabel.heightAnchor.constraint(equalToConstant: 40),
-            
-            titleLabel.leadingAnchor.constraint(equalTo: progressContainer.leadingAnchor),
-            titleLabel.bottomAnchor.constraint(equalTo: progressContainer.topAnchor, constant: -14),
-            
-            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.bottomAnchor.constraint(equalTo: titleLabel.topAnchor, constant: -2),
-            
-            moreButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            moreButton.trailingAnchor.constraint(equalTo: progressContainer.trailingAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: 32),
-            moreButton.heightAnchor.constraint(equalToConstant: 32),
-            
-            subtitleButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -8),
-            subtitleButton.centerYAnchor.constraint(equalTo: moreButton.centerYAnchor),
-            subtitleButton.widthAnchor.constraint(equalToConstant: 32),
-            subtitleButton.heightAnchor.constraint(equalToConstant: 32),
-            
-            skipSegmentButton.trailingAnchor.constraint(equalTo: progressContainer.trailingAnchor),
-            skipSegmentButton.bottomAnchor.constraint(equalTo: progressContainer.topAnchor, constant: -14),
-            skipSegmentButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            failureView.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            failureView.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+            failureView.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, multiplier: 0.88),
+            loadingIndicator.centerXAnchor.constraint(equalTo: controls.play.centerXAnchor),
+            loadingIndicator.centerYAnchor.constraint(equalTo: controls.play.centerYAnchor),
+            feedback.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            feedback.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+            feedback.heightAnchor.constraint(equalToConstant: 48 * scale),
+            feedback.widthAnchor.constraint(greaterThanOrEqualToConstant: 124 * scale),
+            feedback.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, multiplier: 0.9),
+            skipSegmentButton.trailingAnchor.constraint(equalTo: controls.timeline.trailingAnchor),
+            skipSegmentButton.topAnchor.constraint(equalTo: controls.header.bottomAnchor, constant: 12 * scale),
+            skipSegmentButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44 * scale)
         ])
     }
     
-    private func setupGradientOverlay() {
-        let gradientLayer = CAGradientLayer()
-        gradientLayer.name = "gradientLayer"
-        gradientLayer.colors = [
-            UIColor.black.withAlphaComponent(0.5).cgColor,
-            UIColor.black.withAlphaComponent(0.5).cgColor
-        ]
-        gradientLayer.locations = [0.0, 1.0]
-        controlsOverlayView.layer.insertSublayer(gradientLayer, at: 0)
-        self.gradientLayer = gradientLayer
-    }
-    
     private func setupActions() {
-        centerPlayPauseButton.addTarget(self, action: #selector(centerPlayPauseTapped), for: .touchUpInside)
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        pipButton.addTarget(self, action: #selector(pipTapped), for: .touchUpInside)
-        skipBackwardButton.addTarget(self, action: #selector(skipBackwardTapped), for: .touchUpInside)
-        skipForwardButton.addTarget(self, action: #selector(skipForwardTapped), for: .touchUpInside)
-        skipSegmentButton.addTarget(self, action: #selector(skipSegmentTapped), for: .touchUpInside)
+        controls.play.addTarget(self, action: #selector(playPauseTapped), for: .primaryActionTriggered)
+        controls.close.addTarget(self, action: #selector(closeTapped), for: .primaryActionTriggered)
+        controls.pip.addTarget(self, action: #selector(pipTapped), for: .primaryActionTriggered)
+        controls.backward.addTarget(self, action: #selector(skipBackwardTapped), for: .primaryActionTriggered)
+        controls.forward.addTarget(self, action: #selector(skipForwardTapped), for: .primaryActionTriggered)
+        controls.sizing.addTarget(self, action: #selector(toggleSizing), for: .primaryActionTriggered)
+        retryButton.addTarget(self, action: #selector(retryTapped), for: .primaryActionTriggered)
+        skipSegmentButton.addTarget(self, action: #selector(skipSegmentTapped), for: .primaryActionTriggered)
+        controls.timeline.onSeek = { [weak self] in self?.seek(to: $0) }
+        controls.timeline.onPreview = { [weak self] in self?.preview(at: $0) }
         updateSkipButtonIcons()
-        
         setupMoreButtonMenu()
         
+#if !os(tvOS)
+        controls.mute.addTarget(self, action: #selector(toggleMute), for: .primaryActionTriggered)
+        controls.volume.addTarget(self, action: #selector(volumeChanged), for: .valueChanged)
+        controls.volume.addTarget(self, action: #selector(beginVolumeChange), for: .touchDown)
+        controls.volume.addTarget(self, action: #selector(endVolumeChange), for: [.touchCancel, .touchUpInside, .touchUpOutside])
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(containerDoubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
-        doubleTap.cancelsTouchesInView = false
-        videoContainer.addGestureRecognizer(doubleTap)
-        
         let tap = UITapGestureRecognizer(target: self, action: #selector(containerTapped))
         tap.require(toFail: doubleTap)
-        tap.cancelsTouchesInView = false
-        videoContainer.addGestureRecognizer(tap)
-        
-        centerPlayPauseButton.accessibilityLabel = "Play"
-        closeButton.accessibilityLabel = "Close player"
-        pipButton.accessibilityLabel = "Picture in Picture"
-        subtitleButton.accessibilityLabel = "Subtitles"
-        moreButton.accessibilityLabel = "More options"
-        centerPlayPauseButton.accessibilityHint = "Toggles playback"
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHoldGesture(_:)))
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+        [tap, doubleTap, hold, pinch].forEach(primaryRenderView.addGestureRecognizer)
+#endif
     }
     
-    private func setupHoldGesture() {
-        holdGesture = UILongPressGestureRecognizer(target: self, action: #selector(handleHoldGesture(_:)))
-        holdGesture?.minimumPressDuration = 0.5
-        if let g = holdGesture { videoContainer.addGestureRecognizer(g) }
+    @objc private func toggleSizing() {
+        fillingScreen.toggle()
+        renderer.setVideoFill(fillingScreen)
+        let symbol = fillingScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        let config = UIImage.SymbolConfiguration(pointSize: 18 * PlaybackControls.scale, weight: .semibold)
+        controls.sizing.setImage(UIImage(systemName: symbol, withConfiguration: config), for: .normal)
+        controls.sizing.accessibilityLabel = fillingScreen ? "Fit to screen" : "Fill screen"
+        showControlsTemporarily()
     }
+    
+#if !os(tvOS)
+    private var unmutedVolume: Float = 1
+    
+    @objc private func pinched(_ gesture: UIPinchGestureRecognizer) {
+        guard gesture.state == .ended, gesture.scale > 1.1 || gesture.scale < 0.9 else { return }
+        if (gesture.scale > 1) != fillingScreen { toggleSizing() }
+    }
+    
+    @objc private func toggleMute() {
+        controls.volume.value = controls.volume.value > 0 ? 0 : unmutedVolume
+        volumeChanged()
+        showControlsTemporarily()
+    }
+    
+    @objc private func volumeChanged() {
+        let volume = controls.volume.value
+        if volume > 0 { unmutedVolume = volume }
+        renderer.setVolume(volume)
+        let symbol = volume == 0 ? "speaker.slash.fill" : volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"
+        controls.mute.setImage(UIImage(systemName: symbol), for: .normal)
+        controls.mute.accessibilityLabel = volume == 0 ? "Unmute" : "Mute"
+    }
+    
+    @objc private func beginVolumeChange() {
+        isAdjustingVolume = true
+        controlsHideWorkItem?.cancel()
+    }
+    
+    @objc private func endVolumeChange() {
+        isAdjustingVolume = false
+        showControlsTemporarily()
+    }
+#endif
     
     private func setupMoreButtonMenu() {
         let currentSpeed = renderer.getSpeed()
-        let speedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+        let speedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         let speedActions = speedOptions.map { speed in
-            UIAction(title: "\(speed)x", state: currentSpeed == speed ? .on : .off) { [weak self] _ in
+            UIAction(title: "\(speed.formatted())×", state: currentSpeed == speed ? .on : .off) { [weak self] _ in
                 self?.renderer.setSpeed(speed)
+                self?.showControlsTemporarily()
                 self?.setupMoreButtonMenu()
             }
         }
@@ -692,135 +481,31 @@ public final class PlayerViewController: UIViewController {
             children.append(audioMenu)
         }
         
-        moreButton.menu = UIMenu(children: children)
-        moreButton.showsMenuAsPrimaryAction = true
-    }
-    
-    private func installVolumeHostingControllerIfNeeded() {
-        guard volumeHostingController == nil else { return }
-        
-        struct VolumeHostView: View {
-            var onVolumeChanged: (Float) -> Void
-            @State private var volume: Float = 1.0
-            
-            var body: some View {
-                HStack(spacing: 8) {
-                    MusicProgressSlider(
-                        value: Binding(get: { Double(volume) }, set: { newValue in
-                            volume = Float(newValue)
-                            onVolumeChanged(volume)
-                        }),
-                        inRange: 0...1.0,
-                        activeFillColor: .white,
-                        fillColor: .white,
-                        textColor: .clear,
-                        height: 6,
-                        highlights: [],
-                        showsTimeLabels: false,
-                        onEditingChanged: { _ in }
-                    )
-                    .frame(width: 96, height: 20)
-                    .accessibilityLabel("Volume")
-                    
-                    Image(systemName: volume <= 0 ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 18)
-                }
-            }
+        if !audioTracks.isEmpty {
+            children.append(timingMenu(forSubtitles: false))
         }
-        
-        let host = UIHostingController(rootView: AnyView(
-            VolumeHostView(onVolumeChanged: { [weak self] volume in
-                self?.renderer.setVolume(volume)
+        if timeline.isSeekable {
+            if !timeline.chapters.isEmpty {
+                let chapters = UIDeferredMenuElement.uncached { [weak self] complete in
+                    guard let self else { complete([]); return }
+                    let current = self.timeline.chapter(at: self.timeline.displayPosition)
+                    complete(self.timeline.chapters.map { chapter in
+                        UIAction(title: "\(PlaybackTimeline.clock(chapter.time))   \(chapter.title)",
+                                 state: chapter == current ? .on : .off) { [weak self] _ in
+                            self?.seek(to: chapter.time)
+                        }
+                    })
+                }
+                children.append(UIMenu(title: "Chapters", image: UIImage(systemName: "list.bullet"), children: [chapters]))
+            }
+            children.append(UIAction(title: "Start Over", image: UIImage(systemName: "backward.end.fill")) { [weak self] _ in
+                self?.seek(to: 0)
             })
-        ))
-        volumeHostingController = host
-        addChild(host)
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        host.view.backgroundColor = .clear
-        volumeContainer.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.topAnchor.constraint(equalTo: volumeContainer.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: volumeContainer.bottomAnchor),
-            host.view.leadingAnchor.constraint(equalTo: volumeContainer.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: volumeContainer.trailingAnchor),
-        ])
-        host.didMove(toParent: self)
-    }
-    
-    private func installProgressHostingControllerIfNeeded() {
-        guard progressHostingController == nil else { return }
-        
-        struct ProgressHostView: View {
-            @ObservedObject var model: ProgressModel
-            var onEditingChanged: (Bool) -> Void
-            
-            var body: some View {
-                VStack(spacing: 6) {
-                    MusicProgressSlider(
-                        value: Binding(get: { model.position }, set: { model.position = $0 }),
-                        inRange: 0...max(model.duration, 1.0),
-                        activeFillColor: .white,
-                        fillColor: .white,
-                        textColor: .clear,
-                        height: 9,
-                        highlights: model.highlights,
-                        showsTimeLabels: false,
-                        onEditingChanged: onEditingChanged
-                    )
-                    HStack {
-                        Text(timeString(from: model.position))
-                        Spacer()
-                        Text("-" + timeString(from: max(model.duration, 1) - model.position))
-                    }
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.7))
-                    .monospacedDigit()
-                }
-            }
-            
-            private func timeString(from value: Double) -> String {
-                let seconds = Double(value)
-                guard seconds.isFinite, seconds > 0 else { return "00:00" }
-                let total = Int(round(seconds))
-                let s = total % 60
-                let m = (total / 60) % 60
-                let h = total / 3600
-                if h > 0 {
-                    return String(format: "%d:%02d:%02d", h, m, s)
-                } else {
-                    return String(format: "%02d:%02d", m, s)
-                }
-            }
         }
-        
-        let host = UIHostingController(rootView: AnyView(
-            ProgressHostView(model: progressModel) { [weak self] editing in
-                guard let self else { return }
-                self.isSeeking = editing
-                if editing {
-                    self.controlsHideWorkItem?.cancel()
-                    self.showControlsIfNeeded()
-                } else {
-                    self.renderer.seek(to: max(0, self.progressModel.position))
-                    self.showControlsTemporarily()
-                }
-            }
-        ))
-        progressHostingController = host
-        addChild(host)
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        host.view.backgroundColor = .clear
-        host.view.isOpaque = false
-        progressContainer.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.topAnchor.constraint(equalTo: progressContainer.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: progressContainer.bottomAnchor),
-            host.view.leadingAnchor.constraint(equalTo: progressContainer.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: progressContainer.trailingAnchor),
-        ])
-        host.didMove(toParent: self)
+        children.append(UIAction(title: "View Logs", image: UIImage(systemName: "doc.text")) { [weak self] _ in
+            self?.viewLogsTapped()
+        })
+        controls.more.menu = UIMenu(children: children)
     }
     
     @objc private func handleHoldGesture(_ gesture: UILongPressGestureRecognizer) {
@@ -832,106 +517,129 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func beginHoldSpeed() {
+        guard ready, !renderer.isPausedState, !timeline.hasEnded, !isSeeking, originalSpeed == nil else { return }
         originalSpeed = renderer.getSpeed()
-        let pref = UserDefaults.standard.float(forKey: "holdSpeedPlayer")
-        let target = pref > 0 ? Double(pref) : 2.0
+        let pref = UserDefaults.standard.double(forKey: "holdSpeedPlayer")
+        let target = (0.1...100).contains(pref) ? pref : 2
         renderer.setSpeed(target)
 #if !os(tvOS)
         holdHaptic.impactOccurred()
 #endif
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.speedIndicatorLabel.text = String(format: "%.1fx", target)
-            UIView.animate(withDuration: 0.2) { self.speedIndicatorLabel.alpha = 1.0 }
-        }
+        showFeedback("\(target.formatted())×")
     }
     
     private func endHoldSpeed() {
+        guard let originalSpeed else { return }
+        self.originalSpeed = nil
         renderer.setSpeed(originalSpeed)
-        DispatchQueue.main.async { [weak self] in
-            UIView.animate(withDuration: 0.2) { self?.speedIndicatorLabel.alpha = 0.0 }
+        hideFeedback()
+    }
+    
+    private func showFeedback(_ text: String) {
+        feedbackWorkItem?.cancel()
+        feedback.text = "   " + text + "   "
+        feedback.alpha = 1
+        controls.transport.alpha = 0
+        loadingIndicator.alpha = 0
+    }
+    
+    private func hideFeedback() {
+        feedback.alpha = 0
+        controls.transport.alpha = 1
+        loadingIndicator.alpha = loadingIndicator.isAnimating ? 1 : 0
+    }
+    
+    private func preview(at time: Double?) {
+        isSeeking = time != nil
+        guard let time else {
+            hideFeedback()
+            showControlsTemporarily()
+            return
         }
+        controlsHideWorkItem?.cancel()
+        showFeedback(PlaybackTimeline.clock(time))
     }
     
     // MARK: - Playback controls
     
     @objc private func playPauseTapped() {
-        if renderer.isPausedState {
+        if !failureView.isHidden { retryTapped(); return }
+        guard ready else { return }
+        if timeline.hasEnded {
+            if timeline.isSeekable {
+                seek(to: 0)
+                renderer.play()
+            } else {
+                retryTapped()
+            }
+        } else if renderer.isPausedState {
             renderer.play()
-            updatePlayPauseButton(isPaused: false)
         } else {
             renderer.pausePlayback()
-            updatePlayPauseButton(isPaused: true)
         }
+        showControlsTemporarily()
     }
     
-    @objc private func centerPlayPauseTapped() { playPauseTapped() }
+    private func seek(to seconds: Double, reveal: Bool = true) {
+        guard ready, let target = timeline.seek(to: seconds, now: CACurrentMediaTime()) else { return }
+        renderer.seek(to: target)
+        controls.timeline.update(timeline)
+        updateActiveSkipSegment(at: target, duration: cachedDuration)
+        updatePlayPauseButton(isPaused: renderer.isPausedState)
+        if reveal { showControlsTemporarily() }
+    }
+    
+    private func updateSeekControls() {
+        let enabled = ready && timeline.isSeekable
+        controls.backward.isEnabled = enabled
+        controls.forward.isEnabled = enabled
+        controls.timeline.update(timeline)
+        if !enabled { hideSkipButton() }
+    }
     
     private var skipInterval: Double {
         let stored = UserDefaults.standard.double(forKey: "skipIntervalSeconds")
-        return stored > 0 ? stored : 15.0
+        return stored.isFinite && stored > 0 && stored < Double(Int.max) ? stored : 15.0
     }
     
     private static let availableSkipSymbolValues: Set<Int> = [5, 10, 15, 30, 45, 60, 75, 90]
     
     private func updateSkipButtonIcons() {
+        controls.timeline.step = skipInterval
         let interval = Int(skipInterval)
-        let suffix = Self.availableSkipSymbolValues.contains(interval) ? ".\(interval)" : ""
-        let cfg = UIImage.SymbolConfiguration(pointSize: 32, weight: .semibold)
-        skipBackwardButton.setImage(UIImage(systemName: "gobackward\(suffix)", withConfiguration: cfg), for: .normal)
-        skipForwardButton.setImage(UIImage(systemName: "goforward\(suffix)", withConfiguration: cfg), for: .normal)
-        skipBackwardButton.accessibilityLabel = "Skip back \(interval) seconds"
-        skipForwardButton.accessibilityLabel = "Skip forward \(interval) seconds"
-    }
-    
-    @objc private func skipBackwardTapped() {
-        renderer.seek(by: -skipInterval)
-        animateButtonTap(skipBackwardButton)
-#if !os(tvOS)
-        skipHaptic.impactOccurred()
-#endif
-        showControlsTemporarily()
-    }
-    
-    @objc private func skipForwardTapped() {
-        renderer.seek(by: skipInterval)
-        animateButtonTap(skipForwardButton)
-#if !os(tvOS)
-        skipHaptic.impactOccurred()
-#endif
-        showControlsTemporarily()
-    }
-    
-    private func animateButtonTap(_ button: UIButton) {
-        UIView.animate(withDuration: 0.1, delay: 0, options: .curveEaseOut) {
-            button.transform = CGAffineTransform(scaleX: 1.2, y: 1.2)
-        } completion: { _ in
-            UIView.animate(withDuration: 0.15, delay: 0, options: .curveEaseIn) {
-                button.transform = .identity
-            }
+        let suffix = Self.availableSkipSymbolValues.contains(interval) && skipInterval == Double(interval) ? ".\(interval)" : ""
+        let cfg = UIImage.SymbolConfiguration(pointSize: 27 * PlaybackControls.scale, weight: .semibold)
+        func icon(_ name: String) -> UIImage? {
+            UIImage(systemName: name + suffix, withConfiguration: cfg) ?? UIImage(systemName: name, withConfiguration: cfg)
         }
+        controls.backward.setImage(icon("gobackward"), for: .normal)
+        controls.forward.setImage(icon("goforward"), for: .normal)
+        controls.backward.accessibilityLabel = "Skip back \(skipInterval.formatted()) seconds"
+        controls.forward.accessibilityLabel = "Skip forward \(skipInterval.formatted()) seconds"
+    }
+    
+    @objc private func skipBackwardTapped() { skip(forward: false) }
+    @objc private func skipForwardTapped() { skip(forward: true) }
+    
+    private func skip(forward: Bool) {
+        guard ready, timeline.isSeekable, !isSeeking else { return }
+        seek(to: timeline.displayPosition + (forward ? skipInterval : -skipInterval))
+#if !os(tvOS)
+        skipHaptic.impactOccurred()
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let button = forward ? controls.forward : controls.backward
+        button.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            button.transform = .identity
+        }
+#endif
     }
     
     private func updatePlayPauseButton(isPaused: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let cfg = UIImage.SymbolConfiguration(pointSize: 40, weight: .bold)
-            let name = isPaused ? "play.fill" : "pause.fill"
-            
-            self.centerPlayPauseButton.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
-            self.centerPlayPauseButton.accessibilityLabel = isPaused ? "Play" : "Pause"
-            
-            if !self.centerPlayPauseButton.isHidden {
-                UIView.animate(withDuration: 0.2, delay: 0, options: .curveEaseInOut) {
-                    self.centerPlayPauseButton.transform = CGAffineTransform(scaleX: 1.1, y: 1.1)
-                } completion: { _ in
-                    UIView.animate(withDuration: 0.15) {
-                        self.centerPlayPauseButton.transform = .identity
-                    }
-                }
-            }
-            self.showControlsTemporarily()
-        }
+        let cfg = UIImage.SymbolConfiguration(pointSize: 32 * PlaybackControls.scale, weight: .bold)
+        let symbol = timeline.hasEnded ? "arrow.counterclockwise" : isPaused ? "play.fill" : "pause.fill"
+        controls.play.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
+        controls.play.accessibilityLabel = timeline.hasEnded ? "Replay" : isPaused ? "Play" : "Pause"
     }
     
     @objc private func containerTapped() {
@@ -939,101 +647,104 @@ public final class PlayerViewController: UIViewController {
     }
     
     @objc private func containerDoubleTapped(_ gesture: UITapGestureRecognizer) {
-        let isForward = gesture.location(in: videoContainer).x >= videoContainer.bounds.midX
-        let interval = skipInterval
-        renderer.seek(by: isForward ? interval : -interval)
-        showControlsTemporarily()
-#if !os(tvOS)
-        skipHaptic.impactOccurred()
-#endif
-        animateButtonTap(isForward ? skipForwardButton : skipBackwardButton)
+        skip(forward: gesture.location(in: videoContainer).x >= videoContainer.bounds.midX)
     }
     
-    private func showControlsIfNeeded() {
-        guard !controlsVisible else { return }
-        controlsVisible = true
-        syncProgressModelWithCachedPosition()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
-                self.setControlsAlpha(1.0)
-            }
-        }
-    }
-    
-    private func showControlsTemporarily() {
+    @objc private func showControlsTemporarily() {
         controlsHideWorkItem?.cancel()
-        controlsVisible = true
-        syncProgressModelWithCachedPosition()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
-                self.setControlsAlpha(1.0)
+        if !controlsVisible {
+            controlsVisible = true
+            controls.timeline.update(timeline)
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.controls.alpha = 1
             }
+#if os(tvOS)
+            setNeedsFocusUpdate()
+#endif
         }
+        guard !isSeeking, !isAdjustingVolume, failureView.isHidden, !timeline.hasEnded,
+              !renderer.isPausedState, !renderer.isLoadingState, !UIAccessibility.isVoiceOverRunning else { return }
         let work = DispatchWorkItem { [weak self] in self?.hideControls() }
         controlsHideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
-    }
-    
-    private func syncProgressModelWithCachedPosition() {
-        guard !isSeeking, cachedPosition.isFinite, cachedPosition >= 0 else { return }
-        if progressModel.position != cachedPosition {
-            progressModel.position = cachedPosition
-        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
     
     private func hideControls(force: Bool = false) {
         controlsHideWorkItem?.cancel()
-        guard force || (!isSeeking && !renderer.isPausedState && !renderer.isLoadingState) else { return }
+        guard !isSeeking, !isAdjustingVolume, failureView.isHidden else { return }
+        guard force || (!renderer.isPausedState && !renderer.isLoadingState && !timeline.hasEnded
+                        && !UIAccessibility.isVoiceOverRunning) else { return }
         controlsVisible = false
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseIn) {
-                self.setControlsAlpha(0.0)
-            }
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.controls.alpha = 0
         }
     }
     
-    private func setControlsAlpha(_ alpha: CGFloat) {
-        let interactive = alpha > 0.01
-        let controls: [UIView] = [
-            centerPlayPauseButton,
-            progressContainer,
-            closeButton,
-            pipButton,
-            volumeContainer,
-            skipBackwardButton,
-            skipForwardButton,
-            subtitleLabel,
-            titleLabel,
-            moreButton
-        ]
-        
-        for control in controls {
-            control.alpha = alpha
-            control.isUserInteractionEnabled = interactive
-        }
-        controlsOverlayView.alpha = alpha
-        
-        if !subtitleButton.isHidden {
-            subtitleButton.alpha = alpha
-            subtitleButton.isUserInteractionEnabled = interactive
+    public override var canBecomeFirstResponder: Bool { true }
+    
+#if os(tvOS)
+    public override var preferredFocusEnvironments: [UIFocusEnvironment] {
+        if !failureView.isHidden { return [retryButton] }
+        if controlsVisible { return [controls.play] }
+        return super.preferredFocusEnvironments
+    }
+    
+    public override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+        super.didUpdateFocus(in: context, with: coordinator)
+        if controlsVisible, context.nextFocusedView?.isDescendant(of: controls) == true {
+            showControlsTemporarily()
         }
     }
+    
+    public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard let press = presses.first else { return }
+        switch press.type {
+        case .playPause:
+            playPauseTapped()
+        case .menu where controlsVisible && failureView.isHidden:
+            hideControls(force: true)
+        case .menu:
+            closeTapped()
+        case .leftArrow where !controlsVisible:
+            skipBackwardTapped()
+        case .rightArrow where !controlsVisible:
+            skipForwardTapped()
+        case .select where !controlsVisible && skipSegmentButton.isHidden:
+            showControlsTemporarily()
+        default:
+            showControlsTemporarily()
+            super.pressesBegan(presses, with: event)
+        }
+    }
+#else
+    public override var keyCommands: [UIKeyCommand]? {
+        [
+            UIKeyCommand(input: " ", modifierFlags: [], action: #selector(playPauseTapped)),
+            UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(skipBackwardTapped)),
+            UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(skipForwardTapped)),
+            UIKeyCommand(input: "m", modifierFlags: [], action: #selector(toggleMute)),
+            UIKeyCommand(input: "f", modifierFlags: [], action: #selector(toggleSizing)),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(closeTapped))
+        ]
+    }
+#endif
     
     @objc private func closeTapped() {
         persistProgress(position: cachedPosition, duration: cachedDuration, force: true)
         pipController?.cancelPendingStart()
         pipController?.delegate = nil
+        renderer.delegate = nil
+        controlsHideWorkItem?.cancel()
+        feedbackWorkItem?.cancel()
         if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
         renderer.stop()
         ProgressManager.shared.flushPendingSave()
         deactivateAudioSession()
-        if presentingViewController != nil {
-            dismiss(animated: true)
+        if let navigationController, navigationController.topViewController === self,
+           navigationController.viewControllers.first !== self {
+            navigationController.popViewController(animated: true)
         } else {
-            view.window?.rootViewController?.dismiss(animated: true)
+            dismiss(animated: true)
         }
     }
     
@@ -1047,50 +758,30 @@ public final class PlayerViewController: UIViewController {
     }
     
     @objc private func skipSegmentTapped() {
-        guard let segment = currentActiveSegment(at: cachedPosition) else { return }
-        guard let target = resolvedEnd(for: segment, duration: cachedDuration) else { return }
-        renderer.seek(to: max(0, target))
-        showControlsTemporarily()
+        guard let segment = currentActiveSegment(at: timeline.displayPosition) else { return }
+        guard let target = segment.resolvedEnd(duration: cachedDuration) else { return }
+        seek(to: target)
     }
     
     private func updatePosition(_ position: Double, duration: Double) {
-        self.cachedDuration = duration
-        self.cachedPosition = position
+        guard ready, !timeline.hasEnded else { return }
+        timeline.update(position: position, duration: duration, now: CACurrentMediaTime())
+        updateProgressHighlights(duration: cachedDuration)
+        if controlsVisible, !isSeeking { controls.timeline.update(timeline) }
+        updateActiveSkipSegment(at: timeline.displayPosition, duration: cachedDuration)
         
-        let now = CACurrentMediaTime()
-        if now - lastUIUpdateTime > 0.1 {
-            lastUIUpdateTime = now
-            
-            if duration > 0 {
-                self.installProgressHostingControllerIfNeeded()
-                self.updateProgressHighlights(duration: duration)
-            }
-            
-            if controlsVisible, !isSeeking, self.progressModel.position != position {
-                self.progressModel.position = position
-            }
-            
-            let clampedDuration = max(duration, 1.0)
-            if self.progressModel.duration != clampedDuration {
-                self.progressModel.duration = clampedDuration
-            }
-            self.updateActiveSkipSegment(at: position, duration: duration)
-            
-            if !self.didFetchIntroDB, duration.isFinite, duration > 0, let info = self.mediaInfo {
-                self.didFetchIntroDB = true
-                self.fetchIntroDBSegments(for: info, durationMs: Int((duration * 1000).rounded()))
-            }
-            
-            if self.pipController?.isPictureInPictureActive == true {
-                self.pipController?.invalidatePlaybackState()
-            }
+        if !didFetchIntroDB, cachedDuration > 0, cachedDuration * 1000 < Double(Int.max), let info = mediaInfo {
+            didFetchIntroDB = true
+            fetchIntroDBSegments(for: info, durationMs: Int((cachedDuration * 1000).rounded()))
         }
-        
-        persistProgress(position: position, duration: duration)
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.invalidatePlaybackState()
+        }
+        persistProgress(position: cachedPosition, duration: cachedDuration)
     }
     
     private func persistProgress(position: Double, duration: Double, force: Bool = false) {
-        guard position.isFinite, position >= 0,
+        guard timeline.canSave, position.isFinite, position >= 0,
               duration.isFinite, duration > 0,
               let info = mediaInfo else { return }
         
@@ -1114,15 +805,17 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func fetchIntroDBSegments(for info: MediaInfo, durationMs: Int?) {
+        let requestID = loadID
         IntroDBService.shared.fetchSegments(for: info, durationMs: durationMs) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let segments):
                 DispatchQueue.main.async {
+                    guard self.loadID == requestID else { return }
                     self.introDBSegments = segments
                     self.lastHighlightDuration = -1
                     self.updateProgressHighlights(duration: self.cachedDuration)
-                    self.updateActiveSkipSegment(at: self.cachedPosition, duration: self.cachedDuration)
+                    self.updateActiveSkipSegment(at: self.timeline.displayPosition, duration: self.cachedDuration)
                 }
                 Logger.shared.log("Loaded \(segments.count) IntroDB segments", type: "Info")
             case .failure(let error):
@@ -1136,10 +829,7 @@ public final class PlayerViewController: UIViewController {
         guard abs(duration - lastHighlightDuration) >= 1.0 else { return }
         lastHighlightDuration = duration
         
-        let highlights = IntroDBService.shared.highlights(for: introDBSegments, duration: duration)
-        progressModel.highlights = highlights.map {
-            ProgressHighlight(start: $0.start, end: $0.end, color: Color($0.color), label: $0.label)
-        }
+        controls.timeline.highlights = IntroDBService.shared.highlights(for: introDBSegments, duration: duration)
     }
     
     private func currentActiveSegment(at position: Double, duration: Double? = nil) -> IntroDBSegment? {
@@ -1147,6 +837,7 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func updateActiveSkipSegment(at position: Double, duration: Double) {
+        guard ready, timeline.isSeekable, !timeline.hasEnded else { return }
         if introDBSegments.isEmpty && activeSkipSegmentID == nil { return }
         
         let active = currentActiveSegment(at: position, duration: duration)
@@ -1158,7 +849,9 @@ public final class PlayerViewController: UIViewController {
     
     private func showSkipButton(for segment: IntroDBSegment) {
         skipSegmentButton.setTitle("Skip \(segment.db.title)", for: .normal)
-        skipSegmentButton.backgroundColor = segment.db.uiColor.withAlphaComponent(0.55)
+        skipSegmentButton.backgroundColor = UIColor(white: 0.08, alpha: 0.88)
+        skipSegmentButton.layer.borderWidth = 1.5
+        skipSegmentButton.layer.borderColor = segment.db.uiColor.cgColor
         skipSegmentButton.isUserInteractionEnabled = true
         guard skipSegmentButton.isHidden || skipSegmentButton.alpha < 1 else { return }
         skipSegmentButton.isHidden = false
@@ -1166,17 +859,15 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func hideSkipButton() {
+        activeSkipSegmentID = nil
         guard !skipSegmentButton.isHidden else { return }
         UIView.animate(withDuration: 0.2, animations: {
             self.skipSegmentButton.alpha = 0.0
         }, completion: { _ in
+            guard self.activeSkipSegmentID == nil else { return }
             self.skipSegmentButton.isHidden = true
             self.skipSegmentButton.isUserInteractionEnabled = false
         })
-    }
-    
-    private func resolvedEnd(for segment: IntroDBSegment, duration: Double) -> Double? {
-        segment.resolvedEnd(duration: duration)
     }
     
     private func subscribeToSubtitleSettings() {
@@ -1205,7 +896,6 @@ public final class PlayerViewController: UIViewController {
         ) { [weak self] _ in
             guard let self else { return }
             UserDefaults.standard.set(false, forKey: "subtitles_isVisible")
-            self.currentSubtitleSource = nil
             self.renderer.setSubtitleVisible(false)
             self.updateSubtitleButtonAppearance()
             self.updateSubtitleMenu()
@@ -1251,7 +941,34 @@ public final class PlayerViewController: UIViewController {
         
         let trackMenu = UIMenu(title: "Select Track", image: UIImage(systemName: "list.bullet"), children: actions)
         let appearanceMenu = createAppearanceMenu()
-        subtitleButton.menu = UIMenu(title: "Subtitles", children: [trackMenu, appearanceMenu])
+        controls.subtitles.menu = UIMenu(title: "Subtitles", children: [
+            trackMenu, timingMenu(forSubtitles: true), appearanceMenu
+        ])
+    }
+    
+    private func timingMenu(forSubtitles: Bool) -> UIMenu {
+        let delay = forSubtitles ? subtitleDelay : audioDelay
+        let step = forSubtitles ? 0.25 : 0.1
+        let title = forSubtitles ? "Subtitle Timing" : "Audio Timing"
+        let choices = [("Earlier", -step), ("Later", step), ("Reset", 0.0)]
+        let actions = choices.map { name, change in
+            let label = change == 0 ? name : String(format: "%@ by %.2f s", name, step)
+            return UIAction(title: label) { [weak self] _ in
+                guard let self else { return }
+                let value = change == 0 ? 0 : ((delay + change) * 100).rounded() / 100
+                self.renderer.setDelay(value, forSubtitles: forSubtitles)
+                if forSubtitles {
+                    self.subtitleDelay = value
+                    self.updateSubtitleMenu()
+                } else {
+                    self.audioDelay = value
+                    self.setupMoreButtonMenu()
+                }
+                self.showControlsTemporarily()
+            }
+        }
+        return UIMenu(title: title + String(format: "  %+.2f s", delay),
+                      image: UIImage(systemName: "clock"), children: actions)
     }
     
     private func createAppearanceMenu() -> UIMenu {
@@ -1320,36 +1037,38 @@ public final class PlayerViewController: UIViewController {
     }
     
     private func updateSubtitleButtonAppearance() {
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18 * PlaybackControls.scale, weight: .semibold)
         let name = subtitleIsVisible ? "captions.bubble.fill" : "captions.bubble"
-        subtitleButton.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
+        controls.subtitles.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
     }
     
     private func loadSubtitles(_ urls: [String]) {
-        subtitleURLs = urls
-        guard !urls.isEmpty else { return }
-        subtitleButton.isHidden = false
+        subtitleURLs = urls.filter { MPVRenderer.subtitlePath($0) != nil }
+        guard !subtitleURLs.isEmpty else { return }
+        controls.subtitles.isHidden = false
         currentSubtitleIndex = 0
-        currentSubtitleSource = .external(0)
-        UserDefaults.standard.set(true, forKey: "subtitles_isVisible")
-        renderer.applySubtitleStyle(currentSubtitleStyle())
-        renderer.setSubtitleVisible(true)
-        loadCurrentSubtitle()
+        if subtitleIsVisible {
+            currentSubtitleSource = .external(0)
+            loadCurrentSubtitle()
+        }
         updateSubtitleButtonAppearance()
         updateSubtitleMenu()
     }
     
     private func loadCurrentSubtitle() {
-        guard currentSubtitleIndex < subtitleURLs.count else { return }
-        let urlString = subtitleURLs[currentSubtitleIndex]
-        renderer.clearCurrentSubtitleTrack()
-        renderer.addSubtitleTrack(urlString: urlString)
-        renderer.setSubtitleVisible(subtitleIsVisible)
-        Logger.shared.log("Loading subtitle: \(urlString)", type: "Info")
+        guard subtitleURLs.indices.contains(currentSubtitleIndex) else { return }
+        if let id = externalTrackIDs[currentSubtitleIndex] {
+            renderer.selectSubtitleTrack(id: id)
+        } else {
+            renderer.addSubtitleTrack(urlString: subtitleURLs[currentSubtitleIndex])
+        }
     }
     
     private var subtitleIsVisible: Bool {
-        UserDefaults.standard.bool(forKey: "subtitles_isVisible")
+        if UserDefaults.standard.object(forKey: "subtitles_isVisible") == nil {
+            return initialSubtitles?.isEmpty == false
+        }
+        return UserDefaults.standard.bool(forKey: "subtitles_isVisible")
     }
     
     private func subtitleUIColor(forKey key: String, default fallback: UIColor) -> UIColor {
@@ -1377,62 +1096,28 @@ public final class PlayerViewController: UIViewController {
         return UserDefaults.standard.double(forKey: key)
     }
     
-    private func presentStartupErrorAlert(message: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let ac = UIAlertController(title: "Playback Error", message: message, preferredStyle: .alert)
-            ac.addAction(UIAlertAction(title: "OK", style: .default))
-            ac.addAction(UIAlertAction(title: "View Logs", style: .default) { [weak self] _ in
-                self?.viewLogsTapped()
-            })
-            if self.presentedViewController == nil {
-                self.present(ac, animated: true)
-            }
-        }
+    private func showFailure(_ message: String) {
+        ready = false
+        endHoldSpeed()
+        hideFeedback()
+        loadingIndicator.stopAnimating()
+        hideSkipButton()
+        failureMessage.text = "Playback failed\n" + message
+        failureView.isHidden = false
+        controls.transport.isHidden = true
+        controls.metadata.isHidden = true
+        controls.timeline.isHidden = true
+        showControlsTemporarily()
+        setNeedsFocusUpdate()
+        UIAccessibility.post(notification: .screenChanged, argument: failureMessage)
     }
     
-    private func showTransientErrorBanner(_ message: String, duration: TimeInterval = 4.0) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.showErrorBanner(message)
-            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(self.hideErrorBanner), object: nil)
-            self.perform(#selector(self.hideErrorBanner), with: nil, afterDelay: duration)
-        }
-    }
-    
-    @objc private func hideErrorBanner() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            UIView.animate(withDuration: 0.25) {
-                self.errorBanner.alpha = 0.0
-            } completion: { _ in
-                self.errorBanner.transform = .identity
-            }
-        }
-    }
-    
-    @objc private func handleLoggerNotification(_ note: Notification) {
-        guard let info = note.userInfo,
-              let message = info["message"] as? String,
-              let type = info["type"] as? String else { return }
-        
-        guard type.lowercased() == "error" else { return }
-        showTransientErrorBanner(message)
-    }
-    
-    private func showErrorBanner(_ message: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            guard let label = self.errorBanner.viewWithTag(101) as? UILabel else { return }
-            label.text = message
-            
-            self.errorBanner.transform = .identity
-            self.view.bringSubviewToFront(self.errorBanner)
-            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.6, options: .curveEaseOut) {
-                self.errorBanner.alpha = 1.0
-                self.errorBanner.transform = CGAffineTransform(translationX: 0, y: 4)
-            }
-        }
+    @objc private func retryTapped() {
+        guard !failureView.isHidden || timeline.hasEnded, let url = initialURL, let preset = initialPreset else { return }
+        let position = timeline.hasEnded ? 0 : pendingSeekTime ?? timeline.displayPosition
+        load(url: url, preset: preset, headers: initialHeaders)
+        if position > 0 { pendingSeekTime = position }
+        showControlsTemporarily()
     }
     
     @objc private func viewLogsTapped() {
@@ -1477,67 +1162,120 @@ extension PlayerViewController: MPVRendererDelegate {
         updatePlayPauseButton(isPaused: isPaused)
         pipController?.invalidatePlaybackState()
         if isPaused {
+            endHoldSpeed()
             persistProgress(position: cachedPosition, duration: cachedDuration, force: true)
         }
+        showControlsTemporarily()
     }
+    
     func renderer(_ renderer: MPVRenderer, didChangeLoading isLoading: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if isLoading {
-                self.centerPlayPauseButton.isHidden = true
-                self.loadingIndicator.alpha = 1.0
-                self.loadingIndicator.startAnimating()
-            } else {
-                self.loadingIndicator.stopAnimating()
-                self.loadingIndicator.alpha = 0.0
-                self.centerPlayPauseButton.isHidden = false
-                self.updatePlayPauseButton(isPaused: self.renderer.isPausedState)
-            }
+        controls.play.alpha = isLoading ? 0 : 1
+        controls.play.isEnabled = !isLoading
+        if isLoading {
+            loadingIndicator.alpha = isSeeking ? 0 : 1
+            loadingIndicator.startAnimating()
+            controlsHideWorkItem?.cancel()
+        } else {
+            loadingIndicator.stopAnimating()
+            updatePlayPauseButton(isPaused: renderer.isPausedState)
+            if controlsVisible { showControlsTemporarily() }
         }
     }
-    func renderer(_ renderer: MPVRenderer, didBecomeReadyToSeek: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.renderer.applySubtitleStyle(self.currentSubtitleStyle())
-            self.renderer.setSubtitleVisible(self.subtitleIsVisible)
-            
-            self.updatePlayPauseButton(isPaused: self.renderer.isPausedState)
-            
-            if let t = self.pendingSeekTime {
-                self.renderer.seek(to: t)
-                Logger.shared.log("Resumed from \(Int(t))s", type: "Progress")
-                self.pendingSeekTime = nil
-            }
-            if let subs = self.pendingSubtitleURLs {
-                self.pendingSubtitleURLs = nil
-                self.loadSubtitles(subs)
-            }
-            self.setupMoreButtonMenu()
+    
+    func renderer(_ renderer: MPVRenderer, didLoadWithDuration duration: Double, seekable: Bool) {
+        ready = true
+        timeline.setSeekable(seekable)
+        timeline.update(position: 0, duration: duration, now: CACurrentMediaTime())
+        updateSeekControls()
+        updateCurrentSubtitleAppearance()
+        updatePlayPauseButton(isPaused: renderer.isPausedState)
+        if let time = pendingSeekTime, duration <= 0 || time < duration {
+            seek(to: time, reveal: false)
         }
+        pendingSeekTime = nil
+        if let subs = pendingSubtitleURLs {
+            pendingSubtitleURLs = nil
+            loadSubtitles(subs)
+        }
+        setupMoreButtonMenu()
     }
+    
+    func renderer(_ renderer: MPVRenderer, didChangeSeekable seekable: Bool) {
+        guard ready, timeline.isSeekable != seekable else { return }
+        timeline.setSeekable(seekable)
+        updateSeekControls()
+        setupMoreButtonMenu()
+    }
+    
+    func renderer(_ renderer: MPVRenderer, didUpdateChapters chapters: [PlaybackChapter]) {
+        guard timeline.chapters != chapters else { return }
+        timeline.chapters = chapters
+        controls.timeline.update(timeline)
+        setupMoreButtonMenu()
+    }
+    
+    func renderer(_ renderer: MPVRenderer, didUpdateBuffer ranges: [ClosedRange<Double>]) {
+        timeline.buffered = ranges
+        if controlsVisible, !isSeeking { controls.timeline.update(timeline) }
+    }
+    
+    func rendererDidReachEnd(_ renderer: MPVRenderer) {
+        guard ready, !timeline.hasEnded else { return }
+        endHoldSpeed()
+        timeline.finish()
+        persistProgress(position: cachedPosition, duration: cachedDuration, force: true)
+        controls.timeline.update(timeline)
+        hideSkipButton()
+        updatePlayPauseButton(isPaused: true)
+        showControlsTemporarily()
+    }
+    
+    func rendererSeekFailed(_ renderer: MPVRenderer) {
+        timeline.seekFailed()
+        controls.timeline.update(timeline)
+        showNotice("Unable to seek")
+    }
+    
+    func rendererSubtitleFailed(_ renderer: MPVRenderer) {
+        currentSubtitleSource = embeddedSubtitleTracks.first(where: { $0.isSelected }).map { .embedded($0.id) }
+        updateSubtitleMenu()
+        showNotice("Couldn’t load subtitles")
+    }
+    
+    private func showNotice(_ message: String) {
+        guard !isSeeking, originalSpeed == nil, failureView.isHidden else { return }
+        showFeedback(message)
+        UIAccessibility.post(notification: .announcement, argument: message)
+        let work = DispatchWorkItem { [weak self] in self?.hideFeedback() }
+        feedbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+    
     func renderer(_ renderer: MPVRenderer, didFailWith message: String) {
-        showTransientErrorBanner("Playback error: \(message)", duration: 6.0)
+        showFailure(message)
     }
-    func renderer(_ renderer: MPVRenderer, didUpdateSubtitleTracks tracks: [SubtitleTrackInfo]) {
-        embeddedSubtitleTracks = tracks
-        
-        if currentSubtitleSource == nil, pendingSubtitleURLs == nil,
-           let autoSelected = tracks.first(where: { $0.isSelected && !$0.isExternal }) {
-            currentSubtitleSource = .embedded(autoSelected.id)
+    
+    func renderer(_ renderer: MPVRenderer, didUpdateSubtitleTracks tracks: [MediaTrack]) {
+        externalTrackIDs = [:]
+        embeddedSubtitleTracks = tracks.filter { track in
+            guard track.isExternal, let path = track.externalFilename,
+                  let index = subtitleURLs.firstIndex(where: { MPVRenderer.subtitlePath($0) == path }) else { return true }
+            externalTrackIDs[index] = track.id
+            if track.isSelected { currentSubtitleSource = .external(index) }
+            return false
         }
-        
-        if !tracks.isEmpty {
-            subtitleButton.isHidden = false
+        if let selected = embeddedSubtitleTracks.first(where: { $0.isSelected }) {
+            currentSubtitleSource = .embedded(selected.id)
         }
+        controls.subtitles.isHidden = embeddedSubtitleTracks.isEmpty && subtitleURLs.isEmpty
         updateSubtitleButtonAppearance()
         updateSubtitleMenu()
     }
     
-    func renderer(_ renderer: MPVRenderer, didUpdateAudioTracks tracks: [AudioTrackInfo]) {
+    func renderer(_ renderer: MPVRenderer, didUpdateAudioTracks tracks: [MediaTrack]) {
+        guard tracks != audioTracks else { return }
         audioTracks = tracks
-        if currentAudioTrackID == nil, let selected = tracks.first(where: { $0.isSelected }) {
-            currentAudioTrackID = selected.id
-        }
+        currentAudioTrackID = tracks.first(where: { $0.isSelected })?.id
         setupMoreButtonMenu()
     }
 }
@@ -1575,18 +1313,19 @@ extension PlayerViewController: PiPControllerDelegate {
     }
     
     public func pipController(_ c: PiPController, skipByInterval interval: CMTime, completion: @escaping () -> Void) {
-        let target = max(0, cachedPosition + CMTimeGetSeconds(interval))
-        renderer.seek(to: target)
+        let target = max(0, timeline.displayPosition + CMTimeGetSeconds(interval))
+        seek(to: target, reveal: false)
         completion()
     }
     
-    public func pipControllerIsPlaying(_ c: PiPController) -> Bool { !renderer.isPausedState }
+    public func pipControllerIsPlaying(_ c: PiPController) -> Bool { ready && !timeline.hasEnded && !renderer.isPausedState }
     
     public func pipControllerDuration(_ c: PiPController) -> Double { cachedDuration }
     
     public func pipControllerCurrentTime(_ c: PiPController) -> Double { cachedPosition }
     
     @objc private func appWillResignActive() {
+        endHoldSpeed()
         persistProgress(position: cachedPosition, duration: cachedDuration, force: true)
         ProgressManager.shared.flushPendingSave()
     }
